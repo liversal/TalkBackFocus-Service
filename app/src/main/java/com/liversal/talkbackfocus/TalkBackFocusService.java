@@ -240,9 +240,9 @@ public class TalkBackFocusService extends AccessibilityService {
             return "<null>";
         }
         String cleaned = value.toString()
-                .replace("\${ch}", " ")
-                .replace("\${ch}", " ")
-                .replace("\${ch}", " ");
+                .replace('\n', ' ')
+                .replace('\r', ' ')
+                .replace('\t', ' ');
         if (cleaned.length() > 300) {
             return cleaned.substring(0, 300) + "…";
         }
