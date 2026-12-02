@@ -1,0 +1,44 @@
+plugins {
+    id "com.android.application"
+}
+
+def signingStorePath = System.getenv("KEYSTORE_PATH")
+def signingConfigured = signingStorePath != null && !signingStorePath.trim().isEmpty()
+
+android {
+    namespace "com.liversal.talkbackfocus"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.liversal.talkbackfocus"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    signingConfigs {
+        release {
+            if (signingConfigured) {
+                storeFile file(signingStorePath)
+                storePassword System.getenv("KEY_STORE_PASSWORD")
+                keyAlias System.getenv("ALIAS")
+                keyPassword System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signingConfigured) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

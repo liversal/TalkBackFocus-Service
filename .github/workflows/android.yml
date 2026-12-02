@@ -1,0 +1,74 @@
+name: Android build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build signed release APK
+    runs-on: ubuntu-latest
+
+    env:
+      SIGNING_KEY: ${{ secrets.SIGNING_KEY || vars.SIGNING_KEY }}
+      ALIAS: ${{ secrets.ALIAS || vars.ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || vars.KEY_PASSWORD }}
+      KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD || vars.KEY_STORE_PASSWORD }}
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.2.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.2.1"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 14 SDK
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Prepare signing keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for name in SIGNING_KEY ALIAS KEY_PASSWORD KEY_STORE_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing GitHub secret or variable: $name"
+              exit 1
+            fi
+          done
+
+          KEYSTORE_FILE="$RUNNER_TEMP/talkbackfocus-release.jks"
+          printf '%s' "$SIGNING_KEY" | tr -d ' \r\n' | base64 --decode > "$KEYSTORE_FILE"
+          if [[ ! -s "$KEYSTORE_FILE" ]]; then
+            echo "::error::SIGNING_KEY did not produce a non-empty keystore file. Store the keystore file encoded in Base64."
+            exit 1
+          fi
+          chmod 600 "$KEYSTORE_FILE"
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        run: gradle --no-daemon --stacktrace clean assembleRelease
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TalkBackFocusService-release
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
