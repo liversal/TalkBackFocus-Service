@@ -308,7 +308,7 @@ public class TalkBackFocusService extends AccessibilityService {
 
             boolean shown = false;
             try {
-                shown = selected.performAction(AccessibilityNodeInfo.ACTION_SHOW_ON_SCREEN);
+                shown = selected.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
             } catch (RuntimeException e) {
                 Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
             }
@@ -425,7 +425,7 @@ public class TalkBackFocusService extends AccessibilityService {
                 boolean shown = false;
                 try {
                     shown = selected.performAction(
-                            AccessibilityNodeInfo.ACTION_SHOW_ON_SCREEN);
+                            AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
                 } catch (RuntimeException e) {
                     Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
                 }
