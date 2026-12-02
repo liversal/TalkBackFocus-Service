@@ -370,7 +370,27 @@ public class TalkBackFocusService extends AccessibilityService {
      */
     private void registerNewMatches(SearchRequest request,
                                     List<AccessibilityNodeInfo> matches) {
+        int skippedOffscreen = 0;
+
         for (AccessibilityNodeInfo node : matches) {
+            if (node == null) {
+                continue;
+            }
+
+            // Do not count off-screen nodes before the user reaches them.
+            // RecyclerView/ScrollView implementations can expose later, hidden
+            // rows in the tree before earlier lazy-loaded rows have been created.
+            // Counting those nodes now assigns the requested index to the wrong item.
+            if (!node.isVisibleToUser()) {
+                skippedOffscreen++;
+                Log.i(TAG, "GLOBAL_MATCH_SKIPPED_OFFSCREEN"
+                        + " identity=" + getMatchIdentity(node)
+                        + " text=" + cleanLogValue(node.getText())
+                        + " description=" + cleanLogValue(node.getContentDescription())
+                        + " reason=not_visible_to_user");
+                continue;
+            }
+
             String identity = getMatchIdentity(node);
             if (identity == null || !request.seenMatchIdentities.add(identity)) {
                 continue;
@@ -379,7 +399,7 @@ public class TalkBackFocusService extends AccessibilityService {
             int ordinal = request.totalUniqueMatches++;
             Log.i(TAG, "GLOBAL_MATCH_REGISTERED ordinal=" + ordinal
                     + " identity=" + identity
-                    + " visible=" + node.isVisibleToUser()
+                    + " visible=true"
                     + " text=" + cleanLogValue(node.getText())
                     + " description=" + cleanLogValue(node.getContentDescription()));
 
@@ -396,6 +416,7 @@ public class TalkBackFocusService extends AccessibilityService {
         }
 
         Log.i(TAG, "GLOBAL_MATCH_COUNT totalUniqueMatches=" + request.totalUniqueMatches
+                + " skippedOffscreenThisSnapshot=" + skippedOffscreen
                 + " requestedIndex=" + request.index
                 + " targetFound=" + (request.targetIdentity != null));
     }
