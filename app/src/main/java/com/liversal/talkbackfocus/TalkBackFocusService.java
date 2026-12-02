@@ -42,6 +42,8 @@ public class TalkBackFocusService extends AccessibilityService {
                 return;
             }
 
+            dumpAccessibilityWindows();
+
             List<AccessibilityNodeInfo> matches = findMatchingNodes(text, viewId, exact);
             Log.i(TAG, "SEARCH_RESULT count=" + matches.size() + " requestedIndex=" + index);
 
@@ -120,6 +122,131 @@ public class TalkBackFocusService extends AccessibilityService {
         }
 
         return results;
+    }
+
+    /**
+     * Dumps the accessibility hierarchy of every currently available window.
+     * This is diagnostic-only and must never prevent the normal focus search.
+     */
+    private void dumpAccessibilityWindows() {
+        List<AccessibilityWindowInfo> windows;
+        try {
+            windows = getWindows();
+        } catch (RuntimeException e) {
+            Log.e(TAG, "TREE_DUMP_FAILED reason=getWindows", e);
+            return;
+        }
+
+        int windowCount = windows == null ? 0 : windows.size();
+        Log.i(TAG, "TREE_DUMP_BEGIN windows=" + windowCount);
+
+        if (windows == null || windows.isEmpty()) {
+            AccessibilityNodeInfo activeRoot = getRootInActiveWindow();
+            if (activeRoot != null) {
+                Log.i(TAG, "TREE_WINDOW index=-1 source=ACTIVE_ROOT_ONLY");
+                int[] nodeCount = {0};
+                dumpNodeTree(activeRoot, -1, 0, nodeCount);
+            } else {
+                Log.w(TAG, "TREE_DUMP_NO_WINDOWS_AND_NO_ACTIVE_ROOT");
+            }
+            Log.i(TAG, "TREE_DUMP_END windows=" + windowCount);
+            return;
+        }
+
+        for (int i = 0; i < windows.size(); i++) {
+            AccessibilityWindowInfo window = windows.get(i);
+            if (window == null) {
+                Log.w(TAG, "TREE_WINDOW index=" + i + " root=null windowInfo=null");
+                continue;
+            }
+
+            try {
+                Log.i(TAG, "TREE_WINDOW index=" + i
+                        + " type=" + window.getType()
+                        + " layer=" + window.getLayer()
+                        + " active=" + window.isActive()
+                        + " focused=" + window.isFocused()
+                        + " title=" + cleanLogValue(window.getTitle()));
+
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) {
+                    Log.w(TAG, "TREE_WINDOW_ROOT_NULL index=" + i);
+                    continue;
+                }
+
+                int[] nodeCount = {0};
+                dumpNodeTree(root, i, 0, nodeCount);
+                Log.i(TAG, "TREE_WINDOW_END index=" + i + " nodes=" + nodeCount[0]);
+            } catch (RuntimeException e) {
+                Log.e(TAG, "TREE_WINDOW_FAILED index=" + i, e);
+            }
+        }
+
+        Log.i(TAG, "TREE_DUMP_END windows=" + windowCount);
+    }
+
+    private void dumpNodeTree(AccessibilityNodeInfo node, int windowIndex,
+                              int depth, int[] nodeCount) {
+        if (node == null) {
+            return;
+        }
+
+        // Keep diagnostic output bounded on very large or deeply nested screens.
+        if (nodeCount[0] >= 1000) {
+            if (nodeCount[0] == 1000) {
+                Log.w(TAG, "TREE_DUMP_TRUNCATED window=" + windowIndex
+                        + " maxNodesPerWindow=1000");
+                nodeCount[0]++;
+            }
+            return;
+        }
+
+        int currentIndex = nodeCount[0]++;
+        try {
+            Log.i(TAG, "TREE_NODE window=" + windowIndex
+                    + " index=" + currentIndex
+                    + " depth=" + depth
+                    + " text=" + cleanLogValue(node.getText())
+                    + " description=" + cleanLogValue(node.getContentDescription())
+                    + " viewId=" + cleanLogValue(node.getViewIdResourceName())
+                    + " class=" + cleanLogValue(node.getClassName())
+                    + " package=" + cleanLogValue(node.getPackageName())
+                    + " visible=" + node.isVisibleToUser()
+                    + " clickable=" + node.isClickable());
+
+            int childCount = node.getChildCount();
+            for (int i = 0; i < childCount; i++) {
+                try {
+                    AccessibilityNodeInfo child = node.getChild(i);
+                    if (child != null) {
+                        dumpNodeTree(child, windowIndex, depth + 1, nodeCount);
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "TREE_CHILD_FAILED window=" + windowIndex
+                            + " parentIndex=" + currentIndex + " childIndex=" + i, e);
+                }
+                if (nodeCount[0] > 1000) {
+                    break;
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "TREE_NODE_FAILED window=" + windowIndex
+                    + " index=" + currentIndex, e);
+        }
+    }
+
+    private String cleanLogValue(CharSequence value) {
+        if (value == null) {
+            return "<null>";
+        }
+        String cleaned = value.toString()
+                .replace('\\n', ' ')
+                .replace('\\r', ' ')
+                .replace('\\t', ' ');
+        if (cleaned.length() > 300) {
+            return cleaned.substring(0, 300) + "…";
+        }
+        return cleaned;
     }
 
     private void searchRoot(AccessibilityNodeInfo root, String text, String viewId,
