@@ -25,6 +25,8 @@ public class TalkBackFocusService extends AccessibilityService {
     // Retry briefly while Android is attaching the accessibility tree to the active window.
     private static final int MAX_ACTIVE_WINDOW_ATTEMPTS = 8;
     private static final long ACTIVE_WINDOW_RETRY_DELAY_MS = 100L;
+    // Safety bound for large accessibility trees (including long web pages).
+    private static final int MAX_SEARCH_NODES = 10000;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean isReceiverRegistered = false;
@@ -253,13 +255,61 @@ public class TalkBackFocusService extends AccessibilityService {
     private List<AccessibilityNodeInfo> findMatchingNodes(AccessibilityNodeInfo activeRoot,
                                                             String text, String viewId,
                                                             boolean exact) {
-        List<AccessibilityNodeInfo> results = new ArrayList<>();
+        List<AccessibilityNodeInfo> visibleMatches = new ArrayList<>();
+        List<AccessibilityNodeInfo> offscreenMatches = new ArrayList<>();
         if (activeRoot == null) {
-            return results;
+            return visibleMatches;
         }
 
-        searchRoot(activeRoot, text, viewId, exact, results);
-        return results;
+        int visited;
+        boolean truncated = false;
+
+        if (viewId != null && !viewId.isEmpty()) {
+            List<AccessibilityNodeInfo> found =
+                    activeRoot.findAccessibilityNodeInfosByViewId(viewId);
+            int count = found == null ? 0 : Math.min(found.size(), MAX_SEARCH_NODES);
+            for (int i = 0; i < count; i++) {
+                AccessibilityNodeInfo node = found.get(i);
+                if (node != null) {
+                    addMatch(node, visibleMatches, offscreenMatches);
+                }
+            }
+            visited = count;
+            truncated = found != null && found.size() > MAX_SEARCH_NODES;
+        } else {
+            int[] stats = findNodesByText(activeRoot, text, exact,
+                    visibleMatches, offscreenMatches);
+            visited = stats[0];
+            truncated = stats[1] == 1;
+        }
+
+        // Keep on-screen matches first so the default index=0 remains predictable.
+        // Nodes not currently marked visible are still searched because they may be
+        // present below the current viewport in a scrollable page or list.
+        visibleMatches.addAll(offscreenMatches);
+
+        Log.i(TAG, "SEARCH_TREE_SUMMARY visited=" + visited
+                + " visibleMatches=" + (visibleMatches.size() - offscreenMatches.size())
+                + " nonVisibleMatches=" + offscreenMatches.size()
+                + " totalMatches=" + visibleMatches.size()
+                + " truncated=" + truncated
+                + " maxNodes=" + MAX_SEARCH_NODES);
+
+        return visibleMatches;
+    }
+
+    private void addMatch(AccessibilityNodeInfo node,
+                          List<AccessibilityNodeInfo> visibleMatches,
+                          List<AccessibilityNodeInfo> offscreenMatches) {
+        if (node.isVisibleToUser()) {
+            logMatch(node, visibleMatches.size(), true);
+            visibleMatches.add(node);
+        } else {
+            // isVisibleToUser() can be false for nodes outside the current viewport.
+            // Retain them as lower-priority matches instead of discarding them.
+            logMatch(node, visibleMatches.size() + offscreenMatches.size(), false);
+            offscreenMatches.add(node);
+        }
     }
 
     /**
@@ -342,46 +392,62 @@ public class TalkBackFocusService extends AccessibilityService {
         return cleaned;
     }
 
-    private void searchRoot(AccessibilityNodeInfo root, String text, String viewId,
-                            boolean exact, List<AccessibilityNodeInfo> results) {
-        if (viewId != null && !viewId.isEmpty()) {
-            List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByViewId(viewId);
-            if (found != null) {
-                for (AccessibilityNodeInfo node : found) {
-                    if (node != null && node.isVisibleToUser()) {
-                        logMatch(node, results.size());
-                        results.add(node);
+    /**
+     * Iterative full-tree traversal avoids recursion limits on long web documents.
+     * The traversal includes nodes that are outside the visible viewport.
+     */
+    private int[] findNodesByText(AccessibilityNodeInfo root, String query, boolean exact,
+                                  List<AccessibilityNodeInfo> visibleMatches,
+                                  List<AccessibilityNodeInfo> offscreenMatches) {
+        ArrayList<AccessibilityNodeInfo> pending = new ArrayList<>();
+        pending.add(root);
+
+        int visited = 0;
+        boolean truncated = false;
+
+        while (!pending.isEmpty()) {
+            if (visited >= MAX_SEARCH_NODES) {
+                truncated = true;
+                break;
+            }
+
+            AccessibilityNodeInfo node = pending.remove(pending.size() - 1);
+            if (node == null) {
+                continue;
+            }
+            visited++;
+
+            if (matchesQuery(node.getText(), query, exact)
+                    || matchesQuery(node.getContentDescription(), query, exact)) {
+                addMatch(node, visibleMatches, offscreenMatches);
+            }
+
+            int childCount;
+            try {
+                childCount = node.getChildCount();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "SEARCH_CHILD_COUNT_FAILED visited=" + visited, e);
+                continue;
+            }
+
+            // Reverse push preserves the original left-to-right traversal order.
+            for (int i = childCount - 1; i >= 0; i--) {
+                try {
+                    AccessibilityNodeInfo child = node.getChild(i);
+                    if (child != null) {
+                        pending.add(child);
                     }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "SEARCH_CHILD_FAILED visited=" + visited
+                            + " childIndex=" + i, e);
                 }
             }
-        } else {
-            findNodesByText(root, text, exact, results);
         }
+
+        return new int[]{visited, truncated ? 1 : 0};
     }
 
-    private void findNodesByText(AccessibilityNodeInfo node, String query, boolean exact,
-                                 List<AccessibilityNodeInfo> results) {
-        if (node == null) {
-            return;
-        }
-
-        if (node.isVisibleToUser()
-                && (matchesQuery(node.getText(), query, exact)
-                || matchesQuery(node.getContentDescription(), query, exact))) {
-            logMatch(node, results.size());
-            results.add(node);
-        }
-
-        int childCount = node.getChildCount();
-        for (int i = 0; i < childCount; i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) {
-                findNodesByText(child, query, exact, results);
-            }
-        }
-    }
-
-    private void logMatch(AccessibilityNodeInfo node, int index) {
+    private void logMatch(AccessibilityNodeInfo node, int index, boolean visible) {
         Log.i(TAG, "MATCH index=" + index
                 + " package=" + node.getPackageName()
                 + " class=" + node.getClassName()
@@ -390,7 +456,8 @@ public class TalkBackFocusService extends AccessibilityService {
                 + " description=" + node.getContentDescription()
                 + " clickable=" + node.isClickable()
                 + " focusable=" + node.isFocusable()
-                + " visible=" + node.isVisibleToUser());
+                + " visible=" + visible
+                + " scrollable=" + node.isScrollable());
     }
 
     private boolean matchesQuery(CharSequence source, String query, boolean exact) {
