@@ -27,6 +27,9 @@ public class TalkBackFocusService extends AccessibilityService {
     private static final long ACTIVE_WINDOW_RETRY_DELAY_MS = 100L;
     // Safety bound for large accessibility trees (including long web pages).
     private static final int MAX_SEARCH_NODES = 10000;
+    // Bound automatic page movement so a single intent cannot scroll indefinitely.
+    private static final int MAX_AUTO_SCROLL_STEPS = 30;
+    private static final long SCROLL_RECHECK_DELAY_MS = 250L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean isReceiverRegistered = false;
@@ -208,48 +211,200 @@ public class TalkBackFocusService extends AccessibilityService {
 
     private void attemptActiveWindowSearch(String text, String viewId, boolean exact,
                                            int index, int attempt) {
+        attemptActiveWindowSearch(text, viewId, exact, index, attempt, 0, false);
+    }
+
+    private void attemptActiveWindowSearch(String text, String viewId, boolean exact,
+                                           int index, int availabilityAttempt,
+                                           int scrollStep, boolean showOnScreenAttempted) {
         ActiveWindowSnapshot activeWindow = getActiveWindowSnapshot();
 
-        if (activeWindow.root != null) {
-            List<AccessibilityNodeInfo> matches =
-                    findMatchingNodes(activeWindow.root, text, viewId, exact);
+        if (activeWindow.root == null) {
+            Log.w(TAG, "ACTIVE_WINDOW_ROOT_UNAVAILABLE attempt="
+                    + availabilityAttempt + "/" + MAX_ACTIVE_WINDOW_ATTEMPTS);
 
-            Log.i(TAG, "ACTIVE_WINDOW_SEARCH attempt=" + attempt
-                    + " matches=" + matches.size()
-                    + " type=" + windowTypeName(activeWindow.type)
-                    + " rootSource=" + activeWindow.rootSource);
-
-            if (!matches.isEmpty()) {
-                if (index >= 0 && index < matches.size()) {
-                    boolean focused = applyAccessibilityFocus(matches.get(index));
-                    Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
-                            + " selectedIndex=" + index
-                            + " attempt=" + attempt);
-                } else {
-                    Log.w(TAG, "NO_SELECTION: index out of range"
-                            + " matches=" + matches.size()
-                            + " requestedIndex=" + index);
-                }
-                return;
+            if (availabilityAttempt < MAX_ACTIVE_WINDOW_ATTEMPTS) {
+                mainHandler.postDelayed(
+                        () -> attemptActiveWindowSearch(text, viewId, exact, index,
+                                availabilityAttempt + 1, scrollStep, showOnScreenAttempted),
+                        ACTIVE_WINDOW_RETRY_DELAY_MS);
+            } else {
+                Log.w(TAG, "ACTIVE_WINDOW_ROOT_RETRIES_EXHAUSTED");
             }
-        } else {
-            Log.w(TAG, "ACTIVE_WINDOW_ROOT_UNAVAILABLE attempt=" + attempt
-                    + "/" + MAX_ACTIVE_WINDOW_ATTEMPTS);
-        }
-
-        if (attempt < MAX_ACTIVE_WINDOW_ATTEMPTS) {
-            mainHandler.postDelayed(
-                    () -> attemptActiveWindowSearch(text, viewId, exact, index, attempt + 1),
-                    ACTIVE_WINDOW_RETRY_DELAY_MS);
             return;
         }
 
-        Log.w(TAG, "ACTIVE_WINDOW_SEARCH_EXHAUSTED attempts=" + attempt
+        List<AccessibilityNodeInfo> matches =
+                findMatchingNodes(activeWindow.root, text, viewId, exact);
+
+        Log.i(TAG, "ACTIVE_WINDOW_SEARCH attempt=" + availabilityAttempt
+                + " scrollStep=" + scrollStep
+                + " matches=" + matches.size()
+                + " requestedIndex=" + index
+                + " type=" + windowTypeName(activeWindow.type)
+                + " rootSource=" + activeWindow.rootSource);
+
+        if (index >= 0 && index < matches.size()) {
+            AccessibilityNodeInfo selected = matches.get(index);
+
+            if (selected.isVisibleToUser()) {
+                boolean focused = applyAccessibilityFocus(selected);
+                Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
+                        + " selectedIndex=" + index
+                        + " scrollStep=" + scrollStep);
+                return;
+            }
+
+            // Ask the owning view to bring an already-loaded off-screen match into view.
+            if (!showOnScreenAttempted) {
+                boolean shown = false;
+                try {
+                    shown = selected.performAction(
+                            AccessibilityNodeInfo.ACTION_SHOW_ON_SCREEN);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
+                }
+
+                Log.i(TAG, "SHOW_MATCH_ON_SCREEN result=" + shown
+                        + " index=" + index
+                        + " viewId=" + selected.getViewIdResourceName()
+                        + " text=" + cleanLogValue(selected.getText())
+                        + " description=" + cleanLogValue(selected.getContentDescription()));
+
+                if (shown) {
+                    mainHandler.postDelayed(
+                            () -> attemptActiveWindowSearch(text, viewId, exact, index,
+                                    1, scrollStep, true),
+                            SCROLL_RECHECK_DELAY_MS);
+                    return;
+                }
+            }
+
+            Log.i(TAG, "MATCH_OUTSIDE_VIEWPORT index=" + index
+                    + " scrollStep=" + scrollStep
+                    + " action=continue_scrolling");
+        } else {
+            Log.i(TAG, "REQUESTED_OCCURRENCE_NOT_LOADED requestedIndex=" + index
+                    + " currentMatches=" + matches.size());
+        }
+
+        if (scrollStep < MAX_AUTO_SCROLL_STEPS) {
+            boolean scrolled = scrollActiveWindowForward(activeWindow.root, scrollStep + 1);
+            if (scrolled) {
+                mainHandler.postDelayed(
+                        () -> attemptActiveWindowSearch(text, viewId, exact, index,
+                                1, scrollStep + 1, false),
+                        SCROLL_RECHECK_DELAY_MS);
+                return;
+            }
+
+            Log.i(TAG, "AUTO_SCROLL_CANNOT_CONTINUE step=" + scrollStep
+                    + " reason=no_active_scrollable_node_moved");
+        } else {
+            Log.w(TAG, "AUTO_SCROLL_LIMIT_REACHED maxSteps=" + MAX_AUTO_SCROLL_STEPS);
+        }
+
+        Log.w(TAG, "ACTIVE_WINDOW_SEARCH_EXHAUSTED scrollSteps=" + scrollStep
                 + " query=" + (viewId != null && !viewId.isEmpty()
                 ? "id:" + viewId : "text:" + text));
-        if (activeWindow.root != null) {
-            dumpActiveWindowTree(activeWindow);
+        dumpActiveWindowTree(activeWindow);
+    }
+
+    private static final class ScrollCandidate {
+        final AccessibilityNodeInfo node;
+        final long area;
+
+        ScrollCandidate(AccessibilityNodeInfo node, long area) {
+            this.node = node;
+            this.area = area;
         }
+    }
+
+    /**
+     * Scrolls only scrollable nodes belonging to the current active-window root.
+     * Larger visible containers are tried first to favor the main page/list viewport.
+     */
+    private boolean scrollActiveWindowForward(AccessibilityNodeInfo activeRoot, int step) {
+        List<ScrollCandidate> candidates = new ArrayList<>();
+        List<AccessibilityNodeInfo> pending = new ArrayList<>();
+        pending.add(activeRoot);
+
+        int visited = 0;
+        while (!pending.isEmpty() && visited < MAX_SEARCH_NODES) {
+            AccessibilityNodeInfo node = pending.remove(pending.size() - 1);
+            if (node == null) {
+                continue;
+            }
+            visited++;
+
+            try {
+                if (node.isScrollable() && node.isVisibleToUser()) {
+                    android.graphics.Rect bounds = new android.graphics.Rect();
+                    node.getBoundsInScreen(bounds);
+                    long width = Math.max(0, bounds.width());
+                    long height = Math.max(0, bounds.height());
+                    candidates.add(new ScrollCandidate(node, width * height));
+                }
+
+                int childCount = node.getChildCount();
+                for (int i = childCount - 1; i >= 0; i--) {
+                    AccessibilityNodeInfo child = node.getChild(i);
+                    if (child != null) {
+                        pending.add(child);
+                    }
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "SCROLL_NODE_INSPECTION_FAILED step=" + step, e);
+            }
+        }
+
+        // Largest visible container first; small nested carousels get lower priority.
+        java.util.Collections.sort(candidates,
+                (left, right) -> Long.compare(right.area, left.area));
+
+        Log.i(TAG, "AUTO_SCROLL_SCAN step=" + step
+                + " inspectedNodes=" + visited
+                + " scrollableCandidates=" + candidates.size());
+
+        for (ScrollCandidate candidate : candidates) {
+            AccessibilityNodeInfo node = candidate.node;
+            boolean moved = false;
+            try {
+                moved = node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "AUTO_SCROLL_ACTION_FAILED step=" + step
+                        + " class=" + node.getClassName(), e);
+            }
+
+            Log.i(TAG, "AUTO_SCROLL_ATTEMPT step=" + step
+                    + " moved=" + moved
+                    + " package=" + node.getPackageName()
+                    + " class=" + node.getClassName()
+                    + " viewId=" + node.getViewIdResourceName()
+                    + " area=" + candidate.area);
+
+            if (moved) {
+                return true;
+            }
+        }
+
+        // Some WebViews support scroll-forward on the root without reporting
+        // isScrollable=true in their accessibility node.
+        if (!activeRoot.isScrollable()) {
+            boolean moved = false;
+            try {
+                moved = activeRoot.performAction(
+                        AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "AUTO_SCROLL_ROOT_ACTION_FAILED step=" + step, e);
+            }
+            Log.i(TAG, "AUTO_SCROLL_ROOT_ATTEMPT step=" + step + " moved=" + moved);
+            if (moved) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private List<AccessibilityNodeInfo> findMatchingNodes(AccessibilityNodeInfo activeRoot,
