@@ -18,6 +18,7 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -407,8 +408,8 @@ public class TalkBackFocusService extends AccessibilityService {
         if (currentSignature.isEmpty()
                 || !currentSignature.equals(progress.lastViewportSignature)) {
             Log.i(TAG, "SEARCH_PROGRESS_NOT_RESUMED reason=viewport_changed"
-                    + " previousNodes=" + progress.lastViewportSignature.size()
-                    + " currentNodes=" + currentSignature.size());
+                    + " previousAnchors=" + progress.lastViewportSignature.size()
+                    + " currentAnchors=" + currentSignature.size());
             return false;
         }
 
@@ -426,17 +427,37 @@ public class TalkBackFocusService extends AccessibilityService {
         return first == null ? second == null : first.equals(second);
     }
 
-    private List<String> buildViewportSignature(AccessibilityNodeInfo root) {
+    /**
+     * Builds a signature for the actual scroll viewport rather than the complete
+     * accessibility tree. Focus actions can add/remove unrelated accessibility
+     * nodes in the window, which must not be mistaken for user scrolling.
+     *
+     * Collection item coordinates are the most stable anchors. For containers that
+     * do not expose collection metadata, use visible text-bearing descendants and
+     * their screen bounds as a conservative fallback.
+     */
+    private List<String> buildViewportSignature(AccessibilityNodeInfo activeRoot) {
         List<String> signature = new ArrayList<>();
-        if (root == null) {
+        if (activeRoot == null) {
             return signature;
         }
 
+        AccessibilityNodeInfo scrollableRoot = findPrimaryScrollableNode(activeRoot);
+        AccessibilityNodeInfo signatureRoot = scrollableRoot != null
+                ? scrollableRoot : activeRoot;
+
+        String containerIdentity = String.valueOf(signatureRoot.getPackageName()) + "|"
+                + String.valueOf(signatureRoot.getViewIdResourceName()) + "|"
+                + String.valueOf(signatureRoot.getClassName());
+        signature.add("CONTAINER|" + containerIdentity);
+
+        Set<String> collectionRows = new LinkedHashSet<>();
+        List<String> visibleTextAnchors = new ArrayList<>();
         List<AccessibilityNodeInfo> pending = new ArrayList<>();
-        pending.add(root);
+        pending.add(signatureRoot);
         int visited = 0;
 
-        while (!pending.isEmpty() && visited < 2000) {
+        while (!pending.isEmpty() && visited < MAX_SEARCH_NODES) {
             AccessibilityNodeInfo node = pending.remove(pending.size() - 1);
             if (node == null) {
                 continue;
@@ -445,14 +466,22 @@ public class TalkBackFocusService extends AccessibilityService {
 
             try {
                 if (node.isVisibleToUser()) {
-                    android.graphics.Rect bounds = new android.graphics.Rect();
-                    node.getBoundsInScreen(bounds);
-                    signature.add(String.valueOf(node.getClassName()) + "|"
-                            + String.valueOf(node.getViewIdResourceName()) + "|"
-                            + normalizedNodeValue(node.getText()) + "|"
-                            + normalizedNodeValue(node.getContentDescription()) + "|"
-                            + bounds.left + "," + bounds.top + ","
-                            + bounds.right + "," + bounds.bottom);
+                    String collectionIdentity = getCollectionItemIdentity(node);
+                    if (collectionIdentity != null) {
+                        collectionRows.add(collectionIdentity);
+                    } else {
+                        CharSequence text = node.getText();
+                        CharSequence description = node.getContentDescription();
+                        if ((text != null && text.length() > 0)
+                                || (description != null && description.length() > 0)) {
+                            android.graphics.Rect bounds = new android.graphics.Rect();
+                            node.getBoundsInScreen(bounds);
+                            visibleTextAnchors.add(
+                                    "TEXT|" + getMatchFingerprint(node) + "|"
+                                            + bounds.left + "," + bounds.top + ","
+                                            + bounds.right + "," + bounds.bottom);
+                        }
+                    }
                 }
 
                 int childCount = node.getChildCount();
@@ -467,7 +496,51 @@ public class TalkBackFocusService extends AccessibilityService {
             }
         }
 
+        if (!collectionRows.isEmpty()) {
+            signature.addAll(collectionRows);
+            Log.i(TAG, "VIEWPORT_SIGNATURE_BUILT source=collection_rows"
+                    + " rows=" + collectionRows.size()
+                    + " visited=" + visited);
+        } else if (!visibleTextAnchors.isEmpty()) {
+            signature.addAll(visibleTextAnchors);
+            Log.i(TAG, "VIEWPORT_SIGNATURE_BUILT source=visible_text_bounds"
+                    + " anchors=" + visibleTextAnchors.size()
+                    + " visited=" + visited);
+        } else {
+            signature.clear();
+            Log.w(TAG, "VIEWPORT_SIGNATURE_UNAVAILABLE visited=" + visited
+                    + " scrollableRoot=" + (scrollableRoot != null));
+        }
+
         return signature;
+    }
+
+    /**
+     * Re-samples after TalkBack focus has been applied. Some apps rebuild small
+     * portions of their accessibility tree when focus changes, even without scrolling.
+     */
+    private void refreshSearchViewportSignature(SearchRequest request) {
+        if (request == null || request.finished || activeSearchRequest != request) {
+            return;
+        }
+
+        ActiveWindowSnapshot activeWindow = getActiveWindowSnapshot();
+        if (activeWindow.root == null) {
+            Log.w(TAG, "VIEWPORT_SIGNATURE_REFRESH_FAILED reason=active_root_unavailable");
+            return;
+        }
+
+        List<String> signature = buildViewportSignature(activeWindow.root);
+        if (!signature.isEmpty()) {
+            request.lastViewportSignature.clear();
+            request.lastViewportSignature.addAll(signature);
+            request.activePackage = activeWindow.root.getPackageName() == null
+                    ? null : activeWindow.root.getPackageName().toString();
+            Log.i(TAG, "VIEWPORT_SIGNATURE_REFRESHED anchors=" + signature.size()
+                    + " package=" + request.activePackage);
+        } else {
+            Log.w(TAG, "VIEWPORT_SIGNATURE_REFRESH_FAILED reason=no_stable_anchors");
+        }
     }
 
     private void rewindActiveWindowToTop(SearchRequest request, int completedSteps, int attempt) {
@@ -551,6 +624,9 @@ public class TalkBackFocusService extends AccessibilityService {
                     + " selectedGlobalIndex=" + request.index
                     + " totalUniqueMatches=" + request.totalUniqueMatches
                     + " scrollStep=0");
+            if (focused) {
+                refreshSearchViewportSignature(request);
+            }
             request.completedSuccessfully = focused;
             finishSearch(request);
             return;
@@ -1005,6 +1081,9 @@ public class TalkBackFocusService extends AccessibilityService {
                     + " totalUniqueMatches=" + request.totalUniqueMatches
                     + " scrollStep=" + wait.scrollStep
                     + " triggeredAfterContentWait=true");
+            if (focused) {
+                refreshSearchViewportSignature(request);
+            }
             request.completedSuccessfully = focused;
             finishSearch(request);
             return;
