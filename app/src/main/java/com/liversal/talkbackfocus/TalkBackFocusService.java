@@ -16,8 +16,10 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 public class TalkBackFocusService extends AccessibilityService {
 
@@ -41,6 +43,7 @@ public class TalkBackFocusService extends AccessibilityService {
     private boolean isReceiverRegistered = false;
     private PendingContentWait pendingContentWait;
     private Runnable pendingContentWaitRunnable;
+    private SearchRequest activeSearchRequest;
 
     private static final class ActiveWindowSnapshot {
         final AccessibilityNodeInfo root;
@@ -61,23 +64,40 @@ public class TalkBackFocusService extends AccessibilityService {
         }
     }
 
-    private static final class PendingContentWait {
+    /**
+     * State for one MacroDroid request. The list of matches is accumulated across
+     * active-window snapshots so the requested index is global, not per scroll page.
+     */
+    private static final class SearchRequest {
         final String text;
         final String viewId;
         final boolean exact;
         final int index;
+        final Set<String> seenMatchIdentities = new HashSet<>();
+        int totalUniqueMatches;
+        String targetIdentity;
+        AccessibilityNodeInfo targetSnapshot;
+        boolean finished;
+
+        SearchRequest(String text, String viewId, boolean exact, int index) {
+            this.text = text;
+            this.viewId = viewId;
+            this.exact = exact;
+            this.index = index;
+        }
+    }
+
+    private static final class PendingContentWait {
+        final SearchRequest request;
         final int scrollStep;
         final String activePackage;
         long deadlineUptimeMs;
         long lastRelevantEventUptimeMs;
         boolean showOnScreenAttempted;
 
-        PendingContentWait(String text, String viewId, boolean exact, int index,
-                           int scrollStep, String activePackage, boolean showOnScreenAttempted) {
-            this.text = text;
-            this.viewId = viewId;
-            this.exact = exact;
-            this.index = index;
+        PendingContentWait(SearchRequest request, int scrollStep, String activePackage,
+                           boolean showOnScreenAttempted) {
+            this.request = request;
             this.scrollStep = scrollStep;
             this.activePackage = activePackage;
             this.showOnScreenAttempted = showOnScreenAttempted;
@@ -106,12 +126,18 @@ public class TalkBackFocusService extends AccessibilityService {
                 return;
             }
 
-            // A new intent supersedes pending checks from the previous request.
+            // Cancel any previous request before beginning a fresh global match count.
+            if (activeSearchRequest != null) {
+                finishSearch(activeSearchRequest);
+            }
             mainHandler.removeCallbacksAndMessages(null);
             clearPendingContentWait();
 
+            SearchRequest request = new SearchRequest(text, viewId, exact, index);
+            activeSearchRequest = request;
+
             // Search asynchronously across a few short attempts; never block the main thread.
-            attemptActiveWindowSearch(text, viewId, exact, index, 1);
+            attemptActiveWindowSearch(request, 1);
         }
     };
 
@@ -173,6 +199,9 @@ public class TalkBackFocusService extends AccessibilityService {
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacksAndMessages(null);
+        if (activeSearchRequest != null) {
+            finishSearch(activeSearchRequest);
+        }
         pendingContentWait = null;
         pendingContentWaitRunnable = null;
         if (isReceiverRegistered) {
@@ -273,73 +302,154 @@ public class TalkBackFocusService extends AccessibilityService {
         }
     }
 
-    private void attemptActiveWindowSearch(String text, String viewId, boolean exact,
-                                           int index, int attempt) {
-        // A new intent supersedes any search that is still waiting for page content.
-        clearPendingContentWait();
-        ActiveWindowSnapshot activeWindow = getActiveWindowSnapshot();
+    private void attemptActiveWindowSearch(SearchRequest request, int attempt) {
+        if (request == null || request.finished || activeSearchRequest != request) {
+            return;
+        }
 
+        ActiveWindowSnapshot activeWindow = getActiveWindowSnapshot();
         if (activeWindow.root == null) {
             Log.w(TAG, "ACTIVE_WINDOW_ROOT_UNAVAILABLE attempt="
                     + attempt + "/" + MAX_ACTIVE_WINDOW_ATTEMPTS);
 
             if (attempt < MAX_ACTIVE_WINDOW_ATTEMPTS) {
                 mainHandler.postDelayed(
-                        () -> attemptActiveWindowSearch(text, viewId, exact, index, attempt + 1),
+                        () -> attemptActiveWindowSearch(request, attempt + 1),
                         ACTIVE_WINDOW_RETRY_DELAY_MS);
             } else {
                 Log.w(TAG, "ACTIVE_WINDOW_ROOT_RETRIES_EXHAUSTED");
-                showNoMatchToast("active_window_root_unavailable");
+                showNoMatchToast(request, "active_window_root_unavailable");
             }
             return;
         }
 
-        List<AccessibilityNodeInfo> matches =
-                findMatchingNodes(activeWindow.root, text, viewId, exact);
+        List<AccessibilityNodeInfo> matches = findMatchingNodes(
+                activeWindow.root, request.text, request.viewId, request.exact);
+        registerNewMatches(request, matches);
 
         Log.i(TAG, "ACTIVE_WINDOW_SEARCH attempt=" + attempt
-                + " matches=" + matches.size()
-                + " requestedIndex=" + index
+                + " currentTreeMatches=" + matches.size()
+                + " totalUniqueMatches=" + request.totalUniqueMatches
+                + " requestedGlobalIndex=" + request.index
+                + " targetFound=" + (request.targetIdentity != null)
                 + " type=" + windowTypeName(activeWindow.type)
                 + " rootSource=" + activeWindow.rootSource);
 
-        if (index >= 0 && index < matches.size()) {
-            AccessibilityNodeInfo selected = matches.get(index);
-            if (selected.isVisibleToUser()) {
-                boolean focused = applyAccessibilityFocus(selected);
-                Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
-                        + " selectedIndex=" + index + " scrollStep=0");
-                return;
-            }
+        AccessibilityNodeInfo selected = findCurrentTargetMatch(request, matches);
+        if (selected != null && selected.isVisibleToUser()) {
+            boolean focused = applyAccessibilityFocus(selected);
+            Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
+                    + " selectedGlobalIndex=" + request.index
+                    + " totalUniqueMatches=" + request.totalUniqueMatches
+                    + " scrollStep=0");
+            finishSearch(request);
+            return;
+        }
 
-            boolean shown = false;
-            try {
-                shown = selected.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
-            } catch (RuntimeException e) {
-                Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
-            }
-
-            Log.i(TAG, "SHOW_MATCH_ON_SCREEN result=" + shown
-                    + " index=" + index
-                    + " viewId=" + selected.getViewIdResourceName()
-                    + " text=" + cleanLogValue(selected.getText())
-                    + " description=" + cleanLogValue(selected.getContentDescription()));
-
+        if (request.targetIdentity != null) {
+            AccessibilityNodeInfo target = selected != null
+                    ? selected : request.targetSnapshot;
+            boolean shown = requestTargetOnScreen(request, target, 0);
             if (shown) {
-                startContentWait(text, viewId, exact, index, 0,
-                        activeWindow.root, true, SCROLL_RECHECK_DELAY_MS);
+                startContentWait(request, 0, activeWindow.root,
+                        true, SCROLL_RECHECK_DELAY_MS);
                 return;
             }
         } else {
-            Log.i(TAG, "REQUESTED_OCCURRENCE_NOT_LOADED requestedIndex=" + index
-                    + " currentMatches=" + matches.size());
+            Log.i(TAG, "REQUESTED_GLOBAL_OCCURRENCE_NOT_YET_DISCOVERED requestedIndex="
+                    + request.index + " totalUniqueMatches=" + request.totalUniqueMatches);
         }
 
-        scrollAndWaitForContent(text, viewId, exact, index, 0, activeWindow);
+        scrollAndWaitForContent(request, 0, activeWindow);
     }
 
-    private void startContentWait(String text, String viewId, boolean exact, int index,
-                                  int scrollStep, AccessibilityNodeInfo activeRoot,
+    /**
+     * Adds each accessibility node only once across successive active-window trees.
+     * AccessibilityNodeInfo.hashCode() is based on its source-node identity; windowId
+     * keeps identities separate when Android changes the active accessibility window.
+     */
+    private void registerNewMatches(SearchRequest request,
+                                    List<AccessibilityNodeInfo> matches) {
+        for (AccessibilityNodeInfo node : matches) {
+            String identity = getMatchIdentity(node);
+            if (identity == null || !request.seenMatchIdentities.add(identity)) {
+                continue;
+            }
+
+            int ordinal = request.totalUniqueMatches++;
+            Log.i(TAG, "GLOBAL_MATCH_REGISTERED ordinal=" + ordinal
+                    + " identity=" + identity
+                    + " visible=" + node.isVisibleToUser()
+                    + " text=" + cleanLogValue(node.getText())
+                    + " description=" + cleanLogValue(node.getContentDescription()));
+
+            if (ordinal == request.index) {
+                request.targetIdentity = identity;
+                try {
+                    request.targetSnapshot = AccessibilityNodeInfo.obtain(node);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "TARGET_NODE_SNAPSHOT_FAILED globalIndex=" + ordinal, e);
+                }
+                Log.i(TAG, "GLOBAL_TARGET_IDENTIFIED requestedIndex=" + request.index
+                        + " identity=" + identity);
+            }
+        }
+
+        Log.i(TAG, "GLOBAL_MATCH_COUNT totalUniqueMatches=" + request.totalUniqueMatches
+                + " requestedIndex=" + request.index
+                + " targetFound=" + (request.targetIdentity != null));
+    }
+
+    private String getMatchIdentity(AccessibilityNodeInfo node) {
+        if (node == null) {
+            return null;
+        }
+        try {
+            return node.getWindowId() + ":" + Integer.toHexString(node.hashCode());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "MATCH_IDENTITY_FAILED", e);
+            return null;
+        }
+    }
+
+    private AccessibilityNodeInfo findCurrentTargetMatch(
+            SearchRequest request, List<AccessibilityNodeInfo> matches) {
+        if (request.targetIdentity == null || matches == null) {
+            return null;
+        }
+        for (AccessibilityNodeInfo node : matches) {
+            if (request.targetIdentity.equals(getMatchIdentity(node))) {
+                return node;
+            }
+        }
+        return null;
+    }
+
+    private boolean requestTargetOnScreen(SearchRequest request,
+                                          AccessibilityNodeInfo target, int scrollStep) {
+        if (target == null || request.targetIdentity == null) {
+            return false;
+        }
+
+        boolean shown = false;
+        try {
+            shown = target.performAction(
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
+        }
+
+        Log.i(TAG, "SHOW_MATCH_ON_SCREEN result=" + shown
+                + " globalIndex=" + request.index
+                + " scrollStep=" + scrollStep
+                + " viewId=" + target.getViewIdResourceName()
+                + " text=" + cleanLogValue(target.getText())
+                + " description=" + cleanLogValue(target.getContentDescription()));
+        return shown;
+    }
+
+    private void startContentWait(SearchRequest request, int scrollStep,
+                                  AccessibilityNodeInfo activeRoot,
                                   boolean showOnScreenAttempted, long initialDelayMs) {
         clearPendingContentWait();
 
@@ -348,15 +458,17 @@ public class TalkBackFocusService extends AccessibilityService {
             activePackage = activeRoot.getPackageName().toString();
         }
 
-        PendingContentWait wait = new PendingContentWait(text, viewId, exact, index,
-                scrollStep, activePackage, showOnScreenAttempted);
+        PendingContentWait wait = new PendingContentWait(
+                request, scrollStep, activePackage, showOnScreenAttempted);
         pendingContentWait = wait;
 
         Log.i(TAG, "CONTENT_WAIT_BEGIN scrollStep=" + scrollStep
                 + " timeoutMs=" + MAX_CONTENT_WAIT_MS
                 + " pollIntervalMs=" + CONTENT_POLL_INTERVAL_MS
                 + " activePackage=" + activePackage
-                + " initialDelayMs=" + initialDelayMs);
+                + " initialDelayMs=" + initialDelayMs
+                + " requestedGlobalIndex=" + request.index
+                + " totalUniqueMatches=" + request.totalUniqueMatches);
 
         schedulePendingContentCheck(wait, initialDelayMs);
     }
@@ -381,10 +493,13 @@ public class TalkBackFocusService extends AccessibilityService {
     }
 
     private void checkPendingContent(PendingContentWait wait) {
-        if (pendingContentWait != wait) {
+        if (pendingContentWait != wait
+                || wait.request.finished
+                || activeSearchRequest != wait.request) {
             return;
         }
 
+        SearchRequest request = wait.request;
         long now = SystemClock.uptimeMillis();
         long sinceLastEvent = now - wait.lastRelevantEventUptimeMs;
         if (wait.lastRelevantEventUptimeMs > 0
@@ -402,51 +517,44 @@ public class TalkBackFocusService extends AccessibilityService {
                 Log.w(TAG, "CONTENT_WAIT_TIMEOUT rootUnavailable=true"
                         + " scrollStep=" + wait.scrollStep);
                 clearPendingContentWait();
-                showNoMatchToast("active_window_root_lost_during_wait");
+                showNoMatchToast(request, "active_window_root_lost_during_wait");
             }
             return;
         }
 
         List<AccessibilityNodeInfo> matches = findMatchingNodes(
-                activeWindow.root, wait.text, wait.viewId, wait.exact);
+                activeWindow.root, request.text, request.viewId, request.exact);
+        registerNewMatches(request, matches);
 
+        AccessibilityNodeInfo selected = findCurrentTargetMatch(request, matches);
         Log.i(TAG, "CONTENT_WAIT_SEARCH scrollStep=" + wait.scrollStep
-                + " matches=" + matches.size()
-                + " requestedIndex=" + wait.index
+                + " currentTreeMatches=" + matches.size()
+                + " totalUniqueMatches=" + request.totalUniqueMatches
+                + " requestedGlobalIndex=" + request.index
+                + " targetPresentInCurrentTree=" + (selected != null)
                 + " remainingMs=" + Math.max(0L, wait.deadlineUptimeMs - now));
 
-        if (wait.index >= 0 && wait.index < matches.size()) {
-            AccessibilityNodeInfo selected = matches.get(wait.index);
+        if (selected != null && selected.isVisibleToUser()) {
+            clearPendingContentWait();
+            boolean focused = applyAccessibilityFocus(selected);
+            Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
+                    + " selectedGlobalIndex=" + request.index
+                    + " totalUniqueMatches=" + request.totalUniqueMatches
+                    + " scrollStep=" + wait.scrollStep
+                    + " triggeredAfterContentWait=true");
+            finishSearch(request);
+            return;
+        }
 
-            if (selected.isVisibleToUser()) {
-                clearPendingContentWait();
-                boolean focused = applyAccessibilityFocus(selected);
-                Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
-                        + " selectedIndex=" + wait.index
-                        + " scrollStep=" + wait.scrollStep
-                        + " triggeredAfterContentWait=true");
+        if (request.targetIdentity != null && !wait.showOnScreenAttempted) {
+            AccessibilityNodeInfo target = selected != null
+                    ? selected : request.targetSnapshot;
+            boolean shown = requestTargetOnScreen(request, target, wait.scrollStep);
+            wait.showOnScreenAttempted = true;
+            if (shown) {
+                wait.deadlineUptimeMs = SystemClock.uptimeMillis() + MAX_CONTENT_WAIT_MS;
+                schedulePendingContentCheck(wait, SCROLL_RECHECK_DELAY_MS);
                 return;
-            }
-
-            if (!wait.showOnScreenAttempted) {
-                boolean shown = false;
-                try {
-                    shown = selected.performAction(
-                            AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
-                } catch (RuntimeException e) {
-                    Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
-                }
-
-                Log.i(TAG, "SHOW_MATCH_ON_SCREEN_AFTER_WAIT result=" + shown
-                        + " index=" + wait.index
-                        + " scrollStep=" + wait.scrollStep);
-
-                if (shown) {
-                    wait.showOnScreenAttempted = true;
-                    wait.deadlineUptimeMs = SystemClock.uptimeMillis() + MAX_CONTENT_WAIT_MS;
-                    schedulePendingContentCheck(wait, SCROLL_RECHECK_DELAY_MS);
-                    return;
-                }
             }
         }
 
@@ -458,24 +566,29 @@ public class TalkBackFocusService extends AccessibilityService {
         }
 
         Log.i(TAG, "CONTENT_WAIT_FINISHED scrollStep=" + wait.scrollStep
-                + " reason=timeout_or_no_match");
+                + " reason=timeout_or_target_not_visible"
+                + " totalUniqueMatches=" + request.totalUniqueMatches);
         clearPendingContentWait();
-        scrollAndWaitForContent(wait.text, wait.viewId, wait.exact,
-                wait.index, wait.scrollStep, activeWindow);
+        scrollAndWaitForContent(request, wait.scrollStep, activeWindow);
     }
 
-    private void scrollAndWaitForContent(String text, String viewId, boolean exact,
-                                         int index, int currentScrollStep,
+    private void scrollAndWaitForContent(SearchRequest request, int currentScrollStep,
                                          ActiveWindowSnapshot activeWindow) {
+        if (request == null || request.finished || activeSearchRequest != request) {
+            return;
+        }
+
         if (activeWindow.root == null) {
             Log.w(TAG, "AUTO_SCROLL_ABORTED reason=active_root_unavailable");
-            showNoMatchToast("active_window_root_unavailable_before_scroll");
+            showNoMatchToast(request, "active_window_root_unavailable_before_scroll");
             return;
         }
 
         if (currentScrollStep >= MAX_AUTO_SCROLL_STEPS) {
-            Log.w(TAG, "AUTO_SCROLL_LIMIT_REACHED maxSteps=" + MAX_AUTO_SCROLL_STEPS);
-            showNoMatchToast("maximum_scroll_steps_reached");
+            Log.w(TAG, "AUTO_SCROLL_LIMIT_REACHED maxSteps=" + MAX_AUTO_SCROLL_STEPS
+                    + " totalUniqueMatches=" + request.totalUniqueMatches
+                    + " requestedGlobalIndex=" + request.index);
+            showNoMatchToast(request, "maximum_scroll_steps_reached");
             dumpActiveWindowTree(activeWindow);
             return;
         }
@@ -483,22 +596,54 @@ public class TalkBackFocusService extends AccessibilityService {
         int nextStep = currentScrollStep + 1;
         boolean scrolled = scrollActiveWindowForward(activeWindow.root, nextStep);
         if (scrolled) {
-            startContentWait(text, viewId, exact, index, nextStep,
-                    activeWindow.root, false, SCROLL_RECHECK_DELAY_MS);
+            startContentWait(request, nextStep, activeWindow.root,
+                    false, SCROLL_RECHECK_DELAY_MS);
             return;
         }
 
         Log.i(TAG, "AUTO_SCROLL_CANNOT_CONTINUE step=" + currentScrollStep
                 + " reason=no_active_scrollable_node_moved");
         Log.w(TAG, "ACTIVE_WINDOW_SEARCH_EXHAUSTED scrollSteps=" + currentScrollStep
-                + " query=" + (viewId != null && !viewId.isEmpty()
-                ? "id:" + viewId : "text:" + text));
-        showNoMatchToast("no_more_scrollable_content");
+                + " totalUniqueMatches=" + request.totalUniqueMatches
+                + " requestedGlobalIndex=" + request.index
+                + " query=" + (request.viewId != null && !request.viewId.isEmpty()
+                ? "id:" + request.viewId : "text:" + request.text));
+        showNoMatchToast(request, "no_more_scrollable_content");
         dumpActiveWindowTree(activeWindow);
     }
 
-    private void showNoMatchToast(String reason) {
-        Log.i(TAG, "NO_MATCH_TOAST reason=" + reason);
+    private void finishSearch(SearchRequest request) {
+        if (request == null || request.finished) {
+            return;
+        }
+        request.finished = true;
+
+        if (pendingContentWait != null && pendingContentWait.request == request) {
+            clearPendingContentWait();
+        }
+
+        if (request.targetSnapshot != null) {
+            try {
+                request.targetSnapshot.recycle();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "TARGET_NODE_SNAPSHOT_RECYCLE_FAILED", e);
+            }
+            request.targetSnapshot = null;
+        }
+
+        if (activeSearchRequest == request) {
+            activeSearchRequest = null;
+        }
+    }
+
+    private void showNoMatchToast(SearchRequest request, String reason) {
+        if (request == null || request.finished) {
+            return;
+        }
+        Log.i(TAG, "NO_MATCH_TOAST reason=" + reason
+                + " totalUniqueMatches=" + request.totalUniqueMatches
+                + " requestedGlobalIndex=" + request.index);
+        finishSearch(request);
         Toast.makeText(
                 getApplicationContext(),
                 "Aucune correspondance n'a été trouvée.",
@@ -606,10 +751,9 @@ public class TalkBackFocusService extends AccessibilityService {
     private List<AccessibilityNodeInfo> findMatchingNodes(AccessibilityNodeInfo activeRoot,
                                                             String text, String viewId,
                                                             boolean exact) {
-        List<AccessibilityNodeInfo> visibleMatches = new ArrayList<>();
-        List<AccessibilityNodeInfo> offscreenMatches = new ArrayList<>();
+        List<AccessibilityNodeInfo> matches = new ArrayList<>();
         if (activeRoot == null) {
-            return visibleMatches;
+            return matches;
         }
 
         int visited;
@@ -622,45 +766,31 @@ public class TalkBackFocusService extends AccessibilityService {
             for (int i = 0; i < count; i++) {
                 AccessibilityNodeInfo node = found.get(i);
                 if (node != null) {
-                    addMatch(node, visibleMatches, offscreenMatches);
+                    addMatch(node, matches);
                 }
             }
             visited = count;
             truncated = found != null && found.size() > MAX_SEARCH_NODES;
         } else {
-            int[] stats = findNodesByText(activeRoot, text, exact,
-                    visibleMatches, offscreenMatches);
+            int[] stats = findNodesByText(activeRoot, text, exact, matches);
             visited = stats[0];
             truncated = stats[1] == 1;
         }
 
-        // Keep on-screen matches first so the default index=0 remains predictable.
-        // Nodes not currently marked visible are still searched because they may be
-        // present below the current viewport in a scrollable page or list.
-        visibleMatches.addAll(offscreenMatches);
-
+        // Preserve the accessibility tree's traversal order. Moving all visible
+        // matches ahead of off-screen matches changes the natural reading order.
         Log.i(TAG, "SEARCH_TREE_SUMMARY visited=" + visited
-                + " visibleMatches=" + (visibleMatches.size() - offscreenMatches.size())
-                + " nonVisibleMatches=" + offscreenMatches.size()
-                + " totalMatches=" + visibleMatches.size()
+                + " totalMatches=" + matches.size()
                 + " truncated=" + truncated
                 + " maxNodes=" + MAX_SEARCH_NODES);
 
-        return visibleMatches;
+        return matches;
     }
 
     private void addMatch(AccessibilityNodeInfo node,
-                          List<AccessibilityNodeInfo> visibleMatches,
-                          List<AccessibilityNodeInfo> offscreenMatches) {
-        if (node.isVisibleToUser()) {
-            logMatch(node, visibleMatches.size(), true);
-            visibleMatches.add(node);
-        } else {
-            // isVisibleToUser() can be false for nodes outside the current viewport.
-            // Retain them as lower-priority matches instead of discarding them.
-            logMatch(node, visibleMatches.size() + offscreenMatches.size(), false);
-            offscreenMatches.add(node);
-        }
+                          List<AccessibilityNodeInfo> matches) {
+        logMatch(node, matches.size(), node.isVisibleToUser());
+        matches.add(node);
     }
 
     /**
@@ -748,8 +878,7 @@ public class TalkBackFocusService extends AccessibilityService {
      * The traversal includes nodes that are outside the visible viewport.
      */
     private int[] findNodesByText(AccessibilityNodeInfo root, String query, boolean exact,
-                                  List<AccessibilityNodeInfo> visibleMatches,
-                                  List<AccessibilityNodeInfo> offscreenMatches) {
+                                  List<AccessibilityNodeInfo> matches) {
         ArrayList<AccessibilityNodeInfo> pending = new ArrayList<>();
         pending.add(root);
 
@@ -770,7 +899,7 @@ public class TalkBackFocusService extends AccessibilityService {
 
             if (matchesQuery(node.getText(), query, exact)
                     || matchesQuery(node.getContentDescription(), query, exact)) {
-                addMatch(node, visibleMatches, offscreenMatches);
+                addMatch(node, matches);
             }
 
             int childCount;
