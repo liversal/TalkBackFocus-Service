@@ -13,6 +13,7 @@ import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -104,6 +105,10 @@ public class TalkBackFocusService extends AccessibilityService {
                 Log.w(TAG, "IGNORED: both text and id extras are empty");
                 return;
             }
+
+            // A new intent supersedes pending checks from the previous request.
+            mainHandler.removeCallbacksAndMessages(null);
+            clearPendingContentWait();
 
             // Search asynchronously across a few short attempts; never block the main thread.
             attemptActiveWindowSearch(text, viewId, exact, index, 1);
@@ -284,6 +289,7 @@ public class TalkBackFocusService extends AccessibilityService {
                         ACTIVE_WINDOW_RETRY_DELAY_MS);
             } else {
                 Log.w(TAG, "ACTIVE_WINDOW_ROOT_RETRIES_EXHAUSTED");
+                showNoMatchToast("active_window_root_unavailable");
             }
             return;
         }
@@ -396,6 +402,7 @@ public class TalkBackFocusService extends AccessibilityService {
                 Log.w(TAG, "CONTENT_WAIT_TIMEOUT rootUnavailable=true"
                         + " scrollStep=" + wait.scrollStep);
                 clearPendingContentWait();
+                showNoMatchToast("active_window_root_lost_during_wait");
             }
             return;
         }
@@ -462,11 +469,13 @@ public class TalkBackFocusService extends AccessibilityService {
                                          ActiveWindowSnapshot activeWindow) {
         if (activeWindow.root == null) {
             Log.w(TAG, "AUTO_SCROLL_ABORTED reason=active_root_unavailable");
+            showNoMatchToast("active_window_root_unavailable_before_scroll");
             return;
         }
 
         if (currentScrollStep >= MAX_AUTO_SCROLL_STEPS) {
             Log.w(TAG, "AUTO_SCROLL_LIMIT_REACHED maxSteps=" + MAX_AUTO_SCROLL_STEPS);
+            showNoMatchToast("maximum_scroll_steps_reached");
             dumpActiveWindowTree(activeWindow);
             return;
         }
@@ -484,7 +493,17 @@ public class TalkBackFocusService extends AccessibilityService {
         Log.w(TAG, "ACTIVE_WINDOW_SEARCH_EXHAUSTED scrollSteps=" + currentScrollStep
                 + " query=" + (viewId != null && !viewId.isEmpty()
                 ? "id:" + viewId : "text:" + text));
+        showNoMatchToast("no_more_scrollable_content");
         dumpActiveWindowTree(activeWindow);
+    }
+
+    private void showNoMatchToast(String reason) {
+        Log.i(TAG, "NO_MATCH_TOAST reason=" + reason);
+        Toast.makeText(
+                getApplicationContext(),
+                "Aucune correspondance n'a été trouvée.",
+                Toast.LENGTH_SHORT
+        ).show();
     }
 
     private static final class ScrollCandidate {
