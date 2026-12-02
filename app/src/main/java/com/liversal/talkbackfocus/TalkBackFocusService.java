@@ -198,14 +198,26 @@ public class TalkBackFocusService extends AccessibilityService {
             SearchRequest request = new SearchRequest(text, viewId, exact, index);
             activeSearchRequest = request;
 
-            // Reuse progress for consecutive indices only while the visible viewport
-            // is unchanged. Otherwise, start a fresh absolute search from the top.
-            if (tryResumeSearchProgress(request)) {
+            // Index 0 always starts a new sequence at the current viewport.
+            // This applies to both the previous query and a completely new query:
+            // the first visible occurrence is ordinal 0, then search continues forward.
+            if (index == 0) {
+                searchProgress = null;
+                request.rewindingToTop = false;
+                Log.i(TAG, "SEARCH_START_AT_CURRENT_VIEWPORT query="
+                        + (request.viewId != null && !request.viewId.isEmpty()
+                        ? "id:" + request.viewId : "text:" + request.text));
+                attemptActiveWindowSearch(request, 1);
+            } else if (tryResumeSearchProgress(request)) {
+                // Consecutive occurrence indices reuse their previous global count
+                // while the viewport stays where the preceding request left it.
                 request.rewindingToTop = false;
                 Log.i(TAG, "SEARCH_PROGRESS_RESUMED index=" + index
                         + " totalUniqueMatches=" + request.totalUniqueMatches);
                 attemptActiveWindowSearch(request, 1);
             } else {
+                // A new non-zero index without compatible progress retains the
+                // original absolute-search behavior from the top of the list.
                 searchProgress = null;
                 rewindActiveWindowToTop(request, 0, 1);
             }
