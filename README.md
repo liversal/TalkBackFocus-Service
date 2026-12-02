@@ -60,3 +60,13 @@ Dans **Settings → Secrets and variables → Actions**, configurez les quatre v
 Le keystore est décodé dans le répertoire temporaire du runner GitHub Actions et n'est jamais ajouté au dépôt. L'APK release signé est publié dans l'artefact **TalkBackFocusService-release** du workflow.
 
 Environnement de compilation : JDK 17, Gradle 8.2.1, Android Gradle Plugin 8.2.2 et Android SDK 34.
+
+## Diagnostic de l'arbre d'accessibilité
+
+À chaque réception de l'action `com.liversal.talkbackfocus.ACTION_FOCUS`, le service écrit dans Logcat un inventaire des fenêtres accessibles et de leurs éléments. Filtrez Logcat avec le tag `TalkBackFocus`.
+
+Les lignes `TREE_WINDOW` décrivent chaque fenêtre (type, niveau, fenêtre active/focalisée et titre). Les lignes `TREE_NODE` décrivent chaque élément avec son texte, sa description, son identifiant de vue, sa classe, le package propriétaire, sa visibilité et son caractère cliquable. La profondeur dans l'arbre est indiquée par `depth`.
+
+Pour garder les journaux exploitables, l'inventaire est limité à 1 000 éléments par fenêtre et les valeurs textuelles sont tronquées à 300 caractères. Les lignes `TREE_DUMP_TRUNCATED` signalent une limite atteinte. Cet inventaire est diagnostic uniquement : il ne modifie pas les éléments ni le comportement de recherche et de focus.
+
+Attention : les textes affichés par les applications peuvent contenir des informations personnelles. Évitez de partager un journal complet sans vérifier son contenu.
