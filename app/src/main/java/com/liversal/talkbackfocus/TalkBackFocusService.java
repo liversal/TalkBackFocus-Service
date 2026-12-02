@@ -8,6 +8,7 @@ import android.content.IntentFilter;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -30,9 +31,15 @@ public class TalkBackFocusService extends AccessibilityService {
     // Bound automatic page movement so a single intent cannot scroll indefinitely.
     private static final int MAX_AUTO_SCROLL_STEPS = 30;
     private static final long SCROLL_RECHECK_DELAY_MS = 250L;
+    // Wait for accessibility content events, with periodic polling as a fallback.
+    private static final long MAX_CONTENT_WAIT_MS = 2000L;
+    private static final long CONTENT_POLL_INTERVAL_MS = 400L;
+    private static final long CONTENT_EVENT_SETTLE_MS = 150L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean isReceiverRegistered = false;
+    private PendingContentWait pendingContentWait;
+    private Runnable pendingContentWaitRunnable;
 
     private static final class ActiveWindowSnapshot {
         final AccessibilityNodeInfo root;
@@ -50,6 +57,30 @@ public class TalkBackFocusService extends AccessibilityService {
             this.focused = focused;
             this.title = title;
             this.rootSource = rootSource;
+        }
+    }
+
+    private static final class PendingContentWait {
+        final String text;
+        final String viewId;
+        final boolean exact;
+        final int index;
+        final int scrollStep;
+        final String activePackage;
+        long deadlineUptimeMs;
+        long lastRelevantEventUptimeMs;
+        boolean showOnScreenAttempted;
+
+        PendingContentWait(String text, String viewId, boolean exact, int index,
+                           int scrollStep, String activePackage, boolean showOnScreenAttempted) {
+            this.text = text;
+            this.viewId = viewId;
+            this.exact = exact;
+            this.index = index;
+            this.scrollStep = scrollStep;
+            this.activePackage = activePackage;
+            this.showOnScreenAttempted = showOnScreenAttempted;
+            this.deadlineUptimeMs = SystemClock.uptimeMillis() + MAX_CONTENT_WAIT_MS;
         }
     }
 
@@ -100,7 +131,33 @@ public class TalkBackFocusService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // Aucune action automatique : le service réagit uniquement aux Intents reçus.
+        PendingContentWait wait = pendingContentWait;
+        if (wait == null || event == null) {
+            return;
+        }
+
+        int eventType = event.getEventType();
+        boolean relevant = eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                || eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+                || eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                || eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
+        if (!relevant) {
+            return;
+        }
+
+        CharSequence eventPackage = event.getPackageName();
+        if (wait.activePackage != null && eventPackage != null
+                && !wait.activePackage.contentEquals(eventPackage)) {
+            return;
+        }
+
+        wait.lastRelevantEventUptimeMs = SystemClock.uptimeMillis();
+        Log.i(TAG, "CONTENT_EVENT_RECEIVED type=" + AccessibilityEvent.eventTypeToString(eventType)
+                + " package=" + eventPackage
+                + " scrollStep=" + wait.scrollStep);
+
+        // Debounce event bursts: let the browser finish publishing its updated tree.
+        schedulePendingContentCheck(wait, CONTENT_EVENT_SETTLE_MS);
     }
 
     @Override
@@ -111,6 +168,8 @@ public class TalkBackFocusService extends AccessibilityService {
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacksAndMessages(null);
+        pendingContentWait = null;
+        pendingContentWaitRunnable = null;
         if (isReceiverRegistered) {
             unregisterReceiver(focusReceiver);
             isReceiverRegistered = false;
@@ -211,22 +270,17 @@ public class TalkBackFocusService extends AccessibilityService {
 
     private void attemptActiveWindowSearch(String text, String viewId, boolean exact,
                                            int index, int attempt) {
-        attemptActiveWindowSearch(text, viewId, exact, index, attempt, 0, false);
-    }
-
-    private void attemptActiveWindowSearch(String text, String viewId, boolean exact,
-                                           int index, int availabilityAttempt,
-                                           int scrollStep, boolean showOnScreenAttempted) {
+        // A new intent supersedes any search that is still waiting for page content.
+        clearPendingContentWait();
         ActiveWindowSnapshot activeWindow = getActiveWindowSnapshot();
 
         if (activeWindow.root == null) {
             Log.w(TAG, "ACTIVE_WINDOW_ROOT_UNAVAILABLE attempt="
-                    + availabilityAttempt + "/" + MAX_ACTIVE_WINDOW_ATTEMPTS);
+                    + attempt + "/" + MAX_ACTIVE_WINDOW_ATTEMPTS);
 
-            if (availabilityAttempt < MAX_ACTIVE_WINDOW_ATTEMPTS) {
+            if (attempt < MAX_ACTIVE_WINDOW_ATTEMPTS) {
                 mainHandler.postDelayed(
-                        () -> attemptActiveWindowSearch(text, viewId, exact, index,
-                                availabilityAttempt + 1, scrollStep, showOnScreenAttempted),
+                        () -> attemptActiveWindowSearch(text, viewId, exact, index, attempt + 1),
                         ACTIVE_WINDOW_RETRY_DELAY_MS);
             } else {
                 Log.w(TAG, "ACTIVE_WINDOW_ROOT_RETRIES_EXHAUSTED");
@@ -237,8 +291,7 @@ public class TalkBackFocusService extends AccessibilityService {
         List<AccessibilityNodeInfo> matches =
                 findMatchingNodes(activeWindow.root, text, viewId, exact);
 
-        Log.i(TAG, "ACTIVE_WINDOW_SEARCH attempt=" + availabilityAttempt
-                + " scrollStep=" + scrollStep
+        Log.i(TAG, "ACTIVE_WINDOW_SEARCH attempt=" + attempt
                 + " matches=" + matches.size()
                 + " requestedIndex=" + index
                 + " type=" + windowTypeName(activeWindow.type)
@@ -246,17 +299,129 @@ public class TalkBackFocusService extends AccessibilityService {
 
         if (index >= 0 && index < matches.size()) {
             AccessibilityNodeInfo selected = matches.get(index);
-
             if (selected.isVisibleToUser()) {
                 boolean focused = applyAccessibilityFocus(selected);
                 Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
-                        + " selectedIndex=" + index
-                        + " scrollStep=" + scrollStep);
+                        + " selectedIndex=" + index + " scrollStep=0");
                 return;
             }
 
-            // Ask the owning view to bring an already-loaded off-screen match into view.
-            if (!showOnScreenAttempted) {
+            boolean shown = false;
+            try {
+                shown = selected.performAction(AccessibilityNodeInfo.ACTION_SHOW_ON_SCREEN);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
+            }
+
+            Log.i(TAG, "SHOW_MATCH_ON_SCREEN result=" + shown
+                    + " index=" + index
+                    + " viewId=" + selected.getViewIdResourceName()
+                    + " text=" + cleanLogValue(selected.getText())
+                    + " description=" + cleanLogValue(selected.getContentDescription()));
+
+            if (shown) {
+                startContentWait(text, viewId, exact, index, 0,
+                        activeWindow.root, true, SCROLL_RECHECK_DELAY_MS);
+                return;
+            }
+        } else {
+            Log.i(TAG, "REQUESTED_OCCURRENCE_NOT_LOADED requestedIndex=" + index
+                    + " currentMatches=" + matches.size());
+        }
+
+        scrollAndWaitForContent(text, viewId, exact, index, 0, activeWindow);
+    }
+
+    private void startContentWait(String text, String viewId, boolean exact, int index,
+                                  int scrollStep, AccessibilityNodeInfo activeRoot,
+                                  boolean showOnScreenAttempted, long initialDelayMs) {
+        clearPendingContentWait();
+
+        String activePackage = null;
+        if (activeRoot != null && activeRoot.getPackageName() != null) {
+            activePackage = activeRoot.getPackageName().toString();
+        }
+
+        PendingContentWait wait = new PendingContentWait(text, viewId, exact, index,
+                scrollStep, activePackage, showOnScreenAttempted);
+        pendingContentWait = wait;
+
+        Log.i(TAG, "CONTENT_WAIT_BEGIN scrollStep=" + scrollStep
+                + " timeoutMs=" + MAX_CONTENT_WAIT_MS
+                + " pollIntervalMs=" + CONTENT_POLL_INTERVAL_MS
+                + " activePackage=" + activePackage
+                + " initialDelayMs=" + initialDelayMs);
+
+        schedulePendingContentCheck(wait, initialDelayMs);
+    }
+
+    private void schedulePendingContentCheck(PendingContentWait wait, long delayMs) {
+        if (pendingContentWait != wait) {
+            return;
+        }
+        if (pendingContentWaitRunnable != null) {
+            mainHandler.removeCallbacks(pendingContentWaitRunnable);
+        }
+        pendingContentWaitRunnable = () -> checkPendingContent(wait);
+        mainHandler.postDelayed(pendingContentWaitRunnable, Math.max(0L, delayMs));
+    }
+
+    private void clearPendingContentWait() {
+        if (pendingContentWaitRunnable != null) {
+            mainHandler.removeCallbacks(pendingContentWaitRunnable);
+        }
+        pendingContentWaitRunnable = null;
+        pendingContentWait = null;
+    }
+
+    private void checkPendingContent(PendingContentWait wait) {
+        if (pendingContentWait != wait) {
+            return;
+        }
+
+        long now = SystemClock.uptimeMillis();
+        long sinceLastEvent = now - wait.lastRelevantEventUptimeMs;
+        if (wait.lastRelevantEventUptimeMs > 0
+                && sinceLastEvent < CONTENT_EVENT_SETTLE_MS) {
+            schedulePendingContentCheck(wait, CONTENT_EVENT_SETTLE_MS - sinceLastEvent);
+            return;
+        }
+
+        ActiveWindowSnapshot activeWindow = getActiveWindowSnapshot();
+        if (activeWindow.root == null) {
+            Log.w(TAG, "CONTENT_WAIT_ROOT_UNAVAILABLE scrollStep=" + wait.scrollStep);
+            if (now < wait.deadlineUptimeMs) {
+                schedulePendingContentCheck(wait, CONTENT_POLL_INTERVAL_MS);
+            } else {
+                Log.w(TAG, "CONTENT_WAIT_TIMEOUT rootUnavailable=true"
+                        + " scrollStep=" + wait.scrollStep);
+                clearPendingContentWait();
+            }
+            return;
+        }
+
+        List<AccessibilityNodeInfo> matches = findMatchingNodes(
+                activeWindow.root, wait.text, wait.viewId, wait.exact);
+
+        Log.i(TAG, "CONTENT_WAIT_SEARCH scrollStep=" + wait.scrollStep
+                + " matches=" + matches.size()
+                + " requestedIndex=" + wait.index
+                + " remainingMs=" + Math.max(0L, wait.deadlineUptimeMs - now));
+
+        if (wait.index >= 0 && wait.index < matches.size()) {
+            AccessibilityNodeInfo selected = matches.get(wait.index);
+
+            if (selected.isVisibleToUser()) {
+                clearPendingContentWait();
+                boolean focused = applyAccessibilityFocus(selected);
+                Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
+                        + " selectedIndex=" + wait.index
+                        + " scrollStep=" + wait.scrollStep
+                        + " triggeredAfterContentWait=true");
+                return;
+            }
+
+            if (!wait.showOnScreenAttempted) {
                 boolean shown = false;
                 try {
                     shown = selected.performAction(
@@ -265,46 +430,58 @@ public class TalkBackFocusService extends AccessibilityService {
                     Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
                 }
 
-                Log.i(TAG, "SHOW_MATCH_ON_SCREEN result=" + shown
-                        + " index=" + index
-                        + " viewId=" + selected.getViewIdResourceName()
-                        + " text=" + cleanLogValue(selected.getText())
-                        + " description=" + cleanLogValue(selected.getContentDescription()));
+                Log.i(TAG, "SHOW_MATCH_ON_SCREEN_AFTER_WAIT result=" + shown
+                        + " index=" + wait.index
+                        + " scrollStep=" + wait.scrollStep);
 
                 if (shown) {
-                    mainHandler.postDelayed(
-                            () -> attemptActiveWindowSearch(text, viewId, exact, index,
-                                    1, scrollStep, true),
-                            SCROLL_RECHECK_DELAY_MS);
+                    wait.showOnScreenAttempted = true;
+                    wait.deadlineUptimeMs = SystemClock.uptimeMillis() + MAX_CONTENT_WAIT_MS;
+                    schedulePendingContentCheck(wait, SCROLL_RECHECK_DELAY_MS);
                     return;
                 }
             }
-
-            Log.i(TAG, "MATCH_OUTSIDE_VIEWPORT index=" + index
-                    + " scrollStep=" + scrollStep
-                    + " action=continue_scrolling");
-        } else {
-            Log.i(TAG, "REQUESTED_OCCURRENCE_NOT_LOADED requestedIndex=" + index
-                    + " currentMatches=" + matches.size());
         }
 
-        if (scrollStep < MAX_AUTO_SCROLL_STEPS) {
-            boolean scrolled = scrollActiveWindowForward(activeWindow.root, scrollStep + 1);
-            if (scrolled) {
-                mainHandler.postDelayed(
-                        () -> attemptActiveWindowSearch(text, viewId, exact, index,
-                                1, scrollStep + 1, false),
-                        SCROLL_RECHECK_DELAY_MS);
-                return;
-            }
+        now = SystemClock.uptimeMillis();
+        if (now < wait.deadlineUptimeMs) {
+            // Poll even without events: some WebViews do not emit useful accessibility events.
+            schedulePendingContentCheck(wait, CONTENT_POLL_INTERVAL_MS);
+            return;
+        }
 
-            Log.i(TAG, "AUTO_SCROLL_CANNOT_CONTINUE step=" + scrollStep
-                    + " reason=no_active_scrollable_node_moved");
-        } else {
+        Log.i(TAG, "CONTENT_WAIT_FINISHED scrollStep=" + wait.scrollStep
+                + " reason=timeout_or_no_match");
+        clearPendingContentWait();
+        scrollAndWaitForContent(wait.text, wait.viewId, wait.exact,
+                wait.index, wait.scrollStep, activeWindow);
+    }
+
+    private void scrollAndWaitForContent(String text, String viewId, boolean exact,
+                                         int index, int currentScrollStep,
+                                         ActiveWindowSnapshot activeWindow) {
+        if (activeWindow.root == null) {
+            Log.w(TAG, "AUTO_SCROLL_ABORTED reason=active_root_unavailable");
+            return;
+        }
+
+        if (currentScrollStep >= MAX_AUTO_SCROLL_STEPS) {
             Log.w(TAG, "AUTO_SCROLL_LIMIT_REACHED maxSteps=" + MAX_AUTO_SCROLL_STEPS);
+            dumpActiveWindowTree(activeWindow);
+            return;
         }
 
-        Log.w(TAG, "ACTIVE_WINDOW_SEARCH_EXHAUSTED scrollSteps=" + scrollStep
+        int nextStep = currentScrollStep + 1;
+        boolean scrolled = scrollActiveWindowForward(activeWindow.root, nextStep);
+        if (scrolled) {
+            startContentWait(text, viewId, exact, index, nextStep,
+                    activeWindow.root, false, SCROLL_RECHECK_DELAY_MS);
+            return;
+        }
+
+        Log.i(TAG, "AUTO_SCROLL_CANNOT_CONTINUE step=" + currentScrollStep
+                + " reason=no_active_scrollable_node_moved");
+        Log.w(TAG, "ACTIVE_WINDOW_SEARCH_EXHAUSTED scrollSteps=" + currentScrollStep
                 + " query=" + (viewId != null && !viewId.isEmpty()
                 ? "id:" + viewId : "text:" + text));
         dumpActiveWindowTree(activeWindow);
