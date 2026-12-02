@@ -16,9 +16,11 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 public class TalkBackFocusService extends AccessibilityService {
@@ -46,6 +48,7 @@ public class TalkBackFocusService extends AccessibilityService {
     private PendingContentWait pendingContentWait;
     private Runnable pendingContentWaitRunnable;
     private SearchRequest activeSearchRequest;
+    private SearchProgress searchProgress;
 
     private static final class ActiveWindowSnapshot {
         final AccessibilityNodeInfo root;
@@ -75,16 +78,18 @@ public class TalkBackFocusService extends AccessibilityService {
         final String viewId;
         final boolean exact;
         final int index;
-        // Collection row indices are stable when the app exposes collection metadata.
-        final Set<String> seenCollectionIdentities = new HashSet<>();
-        // Fallback for RecyclerViews without collection metadata: match the overlap
-        // between the previous and current visible match sequences.
+        final Map<String, Integer> seenCollectionOrdinals = new HashMap<>();
+        final Map<String, Integer> seenStaticOrdinals = new HashMap<>();
         final List<String> previousVisibleMatchKeys = new ArrayList<>();
+        final List<Integer> previousVisibleMatchOrdinals = new ArrayList<>();
+        final List<String> lastViewportSignature = new ArrayList<>();
         int totalUniqueMatches;
         String targetIdentity;
         AccessibilityNodeInfo targetSnapshot;
         int rewindSteps;
+        String activePackage;
         boolean rewindingToTop = true;
+        boolean completedSuccessfully;
         boolean finished;
 
         SearchRequest(String text, String viewId, boolean exact, int index) {
@@ -92,6 +97,52 @@ public class TalkBackFocusService extends AccessibilityService {
             this.viewId = viewId;
             this.exact = exact;
             this.index = index;
+        }
+    }
+
+    private static final class SearchProgress {
+        final String text;
+        final String viewId;
+        final boolean exact;
+        final int lastCompletedIndex;
+        final int totalUniqueMatches;
+        final String activePackage;
+        final Map<String, Integer> seenCollectionOrdinals;
+        final Map<String, Integer> seenStaticOrdinals;
+        final List<String> previousVisibleMatchKeys;
+        final List<Integer> previousVisibleMatchOrdinals;
+        final List<String> lastViewportSignature;
+
+        SearchProgress(SearchRequest request) {
+            text = request.text;
+            viewId = request.viewId;
+            exact = request.exact;
+            lastCompletedIndex = request.index;
+            totalUniqueMatches = request.totalUniqueMatches;
+            activePackage = request.activePackage;
+            seenCollectionOrdinals = new HashMap<>(request.seenCollectionOrdinals);
+            seenStaticOrdinals = new HashMap<>(request.seenStaticOrdinals);
+            previousVisibleMatchKeys = new ArrayList<>(request.previousVisibleMatchKeys);
+            previousVisibleMatchOrdinals =
+                    new ArrayList<>(request.previousVisibleMatchOrdinals);
+            lastViewportSignature = new ArrayList<>(request.lastViewportSignature);
+        }
+    }
+
+    private static final class MatchEntry {
+        final AccessibilityNodeInfo node;
+        final boolean insideScrollableContent;
+        final String collectionIdentity;
+        final String key;
+        final String staticIdentity;
+
+        MatchEntry(AccessibilityNodeInfo node, boolean insideScrollableContent,
+                   String collectionIdentity, String key, String staticIdentity) {
+            this.node = node;
+            this.insideScrollableContent = insideScrollableContent;
+            this.collectionIdentity = collectionIdentity;
+            this.key = key;
+            this.staticIdentity = staticIdentity;
         }
     }
 
@@ -146,9 +197,17 @@ public class TalkBackFocusService extends AccessibilityService {
             SearchRequest request = new SearchRequest(text, viewId, exact, index);
             activeSearchRequest = request;
 
-            // Always count from the beginning, even when the previous request left
-            // the list partway down. Do not register matches while rewinding.
-            rewindActiveWindowToTop(request, 0, 1);
+            // Reuse progress for consecutive indices only while the visible viewport
+            // is unchanged. Otherwise, start a fresh absolute search from the top.
+            if (tryResumeSearchProgress(request)) {
+                request.rewindingToTop = false;
+                Log.i(TAG, "SEARCH_PROGRESS_RESUMED index=" + index
+                        + " totalUniqueMatches=" + request.totalUniqueMatches);
+                attemptActiveWindowSearch(request, 1);
+            } else {
+                searchProgress = null;
+                rewindActiveWindowToTop(request, 0, 1);
+            }
         }
     };
 
@@ -318,6 +377,99 @@ public class TalkBackFocusService extends AccessibilityService {
      * Returns the main scrollable content to its beginning before a fresh search.
      * This makes the requested index absolute and independent of the previous request.
      */
+
+    private boolean tryResumeSearchProgress(SearchRequest request) {
+        SearchProgress progress = searchProgress;
+        if (progress == null || request == null
+                || request.index <= progress.lastCompletedIndex
+                || !normalizedNodeValue(request.text).equals(normalizedNodeValue(progress.text))
+                || !sameNullableString(request.viewId, progress.viewId)
+                || request.exact != progress.exact) {
+            return false;
+        }
+
+        ActiveWindowSnapshot activeWindow = getActiveWindowSnapshot();
+        if (activeWindow.root == null) {
+            Log.i(TAG, "SEARCH_PROGRESS_NOT_RESUMED reason=active_root_unavailable");
+            return false;
+        }
+
+        String currentPackage = activeWindow.root.getPackageName() == null
+                ? null : activeWindow.root.getPackageName().toString();
+        if (!sameNullableString(currentPackage, progress.activePackage)) {
+            Log.i(TAG, "SEARCH_PROGRESS_NOT_RESUMED reason=package_changed"
+                    + " previous=" + progress.activePackage
+                    + " current=" + currentPackage);
+            return false;
+        }
+
+        List<String> currentSignature = buildViewportSignature(activeWindow.root);
+        if (currentSignature.isEmpty()
+                || !currentSignature.equals(progress.lastViewportSignature)) {
+            Log.i(TAG, "SEARCH_PROGRESS_NOT_RESUMED reason=viewport_changed"
+                    + " previousNodes=" + progress.lastViewportSignature.size()
+                    + " currentNodes=" + currentSignature.size());
+            return false;
+        }
+
+        request.totalUniqueMatches = progress.totalUniqueMatches;
+        request.seenCollectionOrdinals.putAll(progress.seenCollectionOrdinals);
+        request.seenStaticOrdinals.putAll(progress.seenStaticOrdinals);
+        request.previousVisibleMatchKeys.addAll(progress.previousVisibleMatchKeys);
+        request.previousVisibleMatchOrdinals.addAll(progress.previousVisibleMatchOrdinals);
+        request.lastViewportSignature.addAll(progress.lastViewportSignature);
+        request.activePackage = progress.activePackage;
+        return true;
+    }
+
+    private boolean sameNullableString(String first, String second) {
+        return first == null ? second == null : first.equals(second);
+    }
+
+    private List<String> buildViewportSignature(AccessibilityNodeInfo root) {
+        List<String> signature = new ArrayList<>();
+        if (root == null) {
+            return signature;
+        }
+
+        List<AccessibilityNodeInfo> pending = new ArrayList<>();
+        pending.add(root);
+        int visited = 0;
+
+        while (!pending.isEmpty() && visited < 2000) {
+            AccessibilityNodeInfo node = pending.remove(pending.size() - 1);
+            if (node == null) {
+                continue;
+            }
+            visited++;
+
+            try {
+                if (node.isVisibleToUser()) {
+                    android.graphics.Rect bounds = new android.graphics.Rect();
+                    node.getBoundsInScreen(bounds);
+                    signature.add(String.valueOf(node.getClassName()) + "|"
+                            + String.valueOf(node.getViewIdResourceName()) + "|"
+                            + normalizedNodeValue(node.getText()) + "|"
+                            + normalizedNodeValue(node.getContentDescription()) + "|"
+                            + bounds.left + "," + bounds.top + ","
+                            + bounds.right + "," + bounds.bottom);
+                }
+
+                int childCount = node.getChildCount();
+                for (int i = childCount - 1; i >= 0; i--) {
+                    AccessibilityNodeInfo child = node.getChild(i);
+                    if (child != null) {
+                        pending.add(child);
+                    }
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "VIEWPORT_SIGNATURE_NODE_FAILED", e);
+            }
+        }
+
+        return signature;
+    }
+
     private void rewindActiveWindowToTop(SearchRequest request, int completedSteps, int attempt) {
         if (request == null || request.finished || activeSearchRequest != request) {
             return;
@@ -382,7 +534,7 @@ public class TalkBackFocusService extends AccessibilityService {
 
         List<AccessibilityNodeInfo> matches = findMatchingNodes(
                 activeWindow.root, request.text, request.viewId, request.exact);
-        registerNewMatches(request, matches);
+        registerNewMatches(request, matches, activeWindow.root);
 
         Log.i(TAG, "ACTIVE_WINDOW_SEARCH attempt=" + attempt
                 + " currentTreeMatches=" + matches.size()
@@ -399,6 +551,7 @@ public class TalkBackFocusService extends AccessibilityService {
                     + " selectedGlobalIndex=" + request.index
                     + " totalUniqueMatches=" + request.totalUniqueMatches
                     + " scrollStep=0");
+            request.completedSuccessfully = focused;
             finishSearch(request);
             return;
         }
@@ -429,11 +582,12 @@ public class TalkBackFocusService extends AccessibilityService {
      * the end of the previous viewport.
      */
     private void registerNewMatches(SearchRequest request,
-                                    List<AccessibilityNodeInfo> matches) {
+                                    List<AccessibilityNodeInfo> matches,
+                                    AccessibilityNodeInfo activeRoot) {
         int skippedOffscreen = 0;
-        List<AccessibilityNodeInfo> visibleNodes = new ArrayList<>();
-        List<String> visibleKeys = new ArrayList<>();
-        List<String> collectionKeys = new ArrayList<>();
+        AccessibilityNodeInfo scrollableRoot = findPrimaryScrollableNode(activeRoot);
+        List<MatchEntry> entries = new ArrayList<>();
+        List<String> currentScrollKeys = new ArrayList<>();
 
         for (AccessibilityNodeInfo node : matches) {
             if (node == null) {
@@ -449,65 +603,93 @@ public class TalkBackFocusService extends AccessibilityService {
                 continue;
             }
 
-            String collectionIdentity = getCollectionItemIdentity(node);
+            boolean insideScrollable = isDescendantOf(node, scrollableRoot);
+            String collectionIdentity = insideScrollable
+                    ? getCollectionItemIdentity(node) : null;
             String key = collectionIdentity != null
                     ? collectionIdentity : getMatchFingerprint(node);
-            visibleNodes.add(node);
-            visibleKeys.add(key);
-            collectionKeys.add(collectionIdentity);
+            String staticIdentity = insideScrollable
+                    ? null : getStableStaticNodeIdentity(node);
+
+            entries.add(new MatchEntry(
+                    node, insideScrollable, collectionIdentity, key, staticIdentity));
+            if (insideScrollable) {
+                currentScrollKeys.add(key);
+            }
         }
 
         int overlap = calculateSequenceOverlap(
-                request.previousVisibleMatchKeys, visibleKeys);
+                request.previousVisibleMatchKeys, currentScrollKeys);
         int registeredThisSnapshot = 0;
+        int scrollPosition = 0;
+        List<Integer> currentScrollOrdinals = new ArrayList<>();
 
-        for (int i = 0; i < visibleNodes.size(); i++) {
-            AccessibilityNodeInfo node = visibleNodes.get(i);
-            String collectionIdentity = collectionKeys.get(i);
-            boolean alreadyCounted;
+        for (MatchEntry entry : entries) {
+            Integer ordinal;
 
-            if (collectionIdentity != null) {
-                alreadyCounted = !request.seenCollectionIdentities.add(collectionIdentity);
+            if (!entry.insideScrollableContent) {
+                ordinal = request.seenStaticOrdinals.get(entry.staticIdentity);
+                if (ordinal == null) {
+                    ordinal = request.totalUniqueMatches++;
+                    request.seenStaticOrdinals.put(entry.staticIdentity, ordinal);
+                    registeredThisSnapshot++;
+                }
+            } else if (entry.collectionIdentity != null) {
+                ordinal = request.seenCollectionOrdinals.get(entry.collectionIdentity);
+                if (ordinal == null) {
+                    ordinal = request.totalUniqueMatches++;
+                    request.seenCollectionOrdinals.put(entry.collectionIdentity, ordinal);
+                    registeredThisSnapshot++;
+                }
+                currentScrollOrdinals.add(ordinal);
+                scrollPosition++;
             } else {
-                // The first 'overlap' entries are already represented at the end of
-                // the previous viewport. New RecyclerView rows are counted after them.
-                alreadyCounted = i < overlap;
+                if (scrollPosition < overlap
+                        && request.previousVisibleMatchOrdinals.size()
+                        >= request.previousVisibleMatchKeys.size()) {
+                    int previousIndex = request.previousVisibleMatchOrdinals.size()
+                            - overlap + scrollPosition;
+                    ordinal = request.previousVisibleMatchOrdinals.get(previousIndex);
+                } else {
+                    ordinal = request.totalUniqueMatches++;
+                    registeredThisSnapshot++;
+                }
+                currentScrollOrdinals.add(ordinal);
+                scrollPosition++;
             }
 
-            if (alreadyCounted) {
-                continue;
-            }
-
-            int ordinal = request.totalUniqueMatches++;
-            registeredThisSnapshot++;
-            String identity = getMatchIdentity(node);
-
-            Log.i(TAG, "GLOBAL_MATCH_REGISTERED ordinal=" + ordinal
-                    + " identity=" + identity
-                    + " identitySource=" + (collectionIdentity != null
-                    ? "collection_metadata" : "viewport_sequence")
+            Log.i(TAG, "GLOBAL_MATCH_SEEN ordinal=" + ordinal
+                    + " identitySource=" + (!entry.insideScrollableContent
+                    ? "fixed_window_content"
+                    : (entry.collectionIdentity != null
+                    ? "collection_metadata" : "viewport_sequence"))
                     + " visible=true"
-                    + " text=" + cleanLogValue(node.getText())
-                    + " description=" + cleanLogValue(node.getContentDescription()));
+                    + " text=" + cleanLogValue(entry.node.getText())
+                    + " description=" + cleanLogValue(entry.node.getContentDescription()));
 
             if (ordinal == request.index && request.targetSnapshot == null) {
-                request.targetIdentity = identity;
+                request.targetIdentity = getMatchIdentity(entry.node);
                 try {
-                    request.targetSnapshot = AccessibilityNodeInfo.obtain(node);
+                    request.targetSnapshot = AccessibilityNodeInfo.obtain(entry.node);
                 } catch (RuntimeException e) {
                     Log.w(TAG, "TARGET_NODE_SNAPSHOT_FAILED globalIndex=" + ordinal, e);
                 }
                 Log.i(TAG, "GLOBAL_TARGET_IDENTIFIED requestedIndex=" + request.index
-                        + " identity=" + identity);
+                        + " identity=" + request.targetIdentity);
             }
         }
 
-        // Keep the last non-empty sequence. A transient empty accessibility tree
-        // during a RecyclerView update must not erase the overlap baseline.
-        if (!visibleKeys.isEmpty()) {
+        if (!currentScrollKeys.isEmpty()) {
             request.previousVisibleMatchKeys.clear();
-            request.previousVisibleMatchKeys.addAll(visibleKeys);
+            request.previousVisibleMatchKeys.addAll(currentScrollKeys);
+            request.previousVisibleMatchOrdinals.clear();
+            request.previousVisibleMatchOrdinals.addAll(currentScrollOrdinals);
         }
+
+        request.lastViewportSignature.clear();
+        request.lastViewportSignature.addAll(buildViewportSignature(activeRoot));
+        request.activePackage = activeRoot == null || activeRoot.getPackageName() == null
+                ? null : activeRoot.getPackageName().toString();
 
         Log.i(TAG, "GLOBAL_MATCH_COUNT totalUniqueMatches=" + request.totalUniqueMatches
                 + " registeredThisSnapshot=" + registeredThisSnapshot
@@ -515,6 +697,68 @@ public class TalkBackFocusService extends AccessibilityService {
                 + " skippedOffscreenThisSnapshot=" + skippedOffscreen
                 + " requestedIndex=" + request.index
                 + " targetFound=" + (request.targetIdentity != null));
+    }
+
+    private boolean isDescendantOf(AccessibilityNodeInfo node,
+                                   AccessibilityNodeInfo possibleAncestor) {
+        if (node == null || possibleAncestor == null) {
+            return false;
+        }
+
+        AccessibilityNodeInfo current = node;
+        int depth = 0;
+        while (current != null && depth++ < 30) {
+            try {
+                if (current.equals(possibleAncestor)) {
+                    return true;
+                }
+                current = current.getParent();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "ANCESTOR_CHECK_FAILED", e);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Fixed elements such as page titles are counted once. The ancestor path and
+     * child positions distinguish separate static elements with identical labels.
+     */
+    private String getStableStaticNodeIdentity(AccessibilityNodeInfo node) {
+        StringBuilder identity = new StringBuilder();
+        AccessibilityNodeInfo current = node;
+        int depth = 0;
+
+        while (current != null && depth++ < 20) {
+            AccessibilityNodeInfo parent = null;
+            int childIndex = -1;
+            try {
+                parent = current.getParent();
+                if (parent != null) {
+                    int childCount = parent.getChildCount();
+                    for (int i = 0; i < childCount; i++) {
+                        AccessibilityNodeInfo child = parent.getChild(i);
+                        if (child != null && child.equals(current)) {
+                            childIndex = i;
+                            break;
+                        }
+                    }
+                }
+
+                String segment = String.valueOf(current.getClassName()) + "|"
+                        + String.valueOf(current.getViewIdResourceName()) + "|"
+                        + normalizedNodeValue(current.getText()) + "|"
+                        + normalizedNodeValue(current.getContentDescription());
+                identity.insert(0, "/" + childIndex + ":" + segment);
+                current = parent;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "STATIC_NODE_IDENTITY_FAILED", e);
+                break;
+            }
+        }
+
+        return identity.toString();
     }
 
     private int calculateSequenceOverlap(List<String> previous, List<String> current) {
@@ -743,7 +987,7 @@ public class TalkBackFocusService extends AccessibilityService {
 
         List<AccessibilityNodeInfo> matches = findMatchingNodes(
                 activeWindow.root, request.text, request.viewId, request.exact);
-        registerNewMatches(request, matches);
+        registerNewMatches(request, matches, activeWindow.root);
 
         AccessibilityNodeInfo selected = findCurrentTargetMatch(request, matches);
         Log.i(TAG, "CONTENT_WAIT_SEARCH scrollStep=" + wait.scrollStep
@@ -761,6 +1005,7 @@ public class TalkBackFocusService extends AccessibilityService {
                     + " totalUniqueMatches=" + request.totalUniqueMatches
                     + " scrollStep=" + wait.scrollStep
                     + " triggeredAfterContentWait=true");
+            request.completedSuccessfully = focused;
             finishSearch(request);
             return;
         }
@@ -921,6 +1166,12 @@ public class TalkBackFocusService extends AccessibilityService {
         }
         request.finished = true;
 
+        if (request.completedSuccessfully) {
+            searchProgress = new SearchProgress(request);
+            Log.i(TAG, "SEARCH_PROGRESS_SAVED lastCompletedIndex=" + request.index
+                    + " totalUniqueMatches=" + request.totalUniqueMatches);
+        }
+
         if (pendingContentWait != null && pendingContentWait.request == request) {
             clearPendingContentWait();
         }
@@ -1059,24 +1310,14 @@ public class TalkBackFocusService extends AccessibilityService {
             return matches;
         }
 
-        // Search the main scrollable content instead of fixed screen chrome such as
-        // a page title. If the window has no scrollable content, use the active root.
-        AccessibilityNodeInfo searchRoot = findPrimaryScrollableNode(activeRoot);
-        if (searchRoot == null) {
-            searchRoot = activeRoot;
-        }
-
-        Log.i(TAG, "SEARCH_SCOPE class=" + searchRoot.getClassName()
-                + " viewId=" + searchRoot.getViewIdResourceName()
-                + " isScrollable=" + searchRoot.isScrollable()
-                + " usesActiveRoot=" + (searchRoot == activeRoot));
-
+        // Search the complete active window so partial matches in fixed labels
+        // and other visible regions are not omitted.
         int visited;
         boolean truncated = false;
 
         if (viewId != null && !viewId.isEmpty()) {
             List<AccessibilityNodeInfo> found =
-                    searchRoot.findAccessibilityNodeInfosByViewId(viewId);
+                    activeRoot.findAccessibilityNodeInfosByViewId(viewId);
             int count = found == null ? 0 : Math.min(found.size(), MAX_SEARCH_NODES);
             for (int i = 0; i < count; i++) {
                 AccessibilityNodeInfo node = found.get(i);
@@ -1087,16 +1328,16 @@ public class TalkBackFocusService extends AccessibilityService {
             visited = count;
             truncated = found != null && found.size() > MAX_SEARCH_NODES;
         } else {
-            int[] stats = findNodesByText(searchRoot, text, exact, matches);
+            int[] stats = findNodesByText(activeRoot, text, exact, matches);
             visited = stats[0];
             truncated = stats[1] == 1;
         }
 
-        Log.i(TAG, "SEARCH_TREE_SUMMARY visited=" + visited
+        Log.i(TAG, "SEARCH_TREE_SUMMARY scope=complete_active_window"
+                + " visited=" + visited
                 + " totalMatches=" + matches.size()
                 + " truncated=" + truncated
                 + " maxNodes=" + MAX_SEARCH_NODES);
-
         return matches;
     }
 
