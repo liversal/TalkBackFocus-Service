@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -177,23 +178,48 @@ public class TalkBackFocusService extends AccessibilityService {
             String text = intent.getStringExtra("text");
             String viewId = intent.getStringExtra("id");
             boolean exact = intent.getBooleanExtra("exact", false);
+            boolean selectText = intent.getBooleanExtra("select_text", false);
             int index = intent.getIntExtra("index", 0);
 
             Log.i(TAG, "BROADCAST_RECEIVED action=" + intent.getAction()
                     + " text=" + text + " id=" + viewId
-                    + " exact=" + exact + " index=" + index);
+                    + " exact=" + exact + " select_text=" + selectText
+                    + " index=" + index);
 
-            if ((text == null || text.isEmpty()) && (viewId == null || viewId.isEmpty())) {
+            if (selectText && (text == null || text.trim().isEmpty())) {
+                Log.w(TAG, "TEXT_SELECTION_IGNORED reason=empty_query");
+                showTextSelectionMessage("Indique un mot à rechercher.");
+                return;
+            }
+            if (!selectText && (text == null || text.isEmpty())
+                    && (viewId == null || viewId.isEmpty())) {
                 Log.w(TAG, "IGNORED: both text and id extras are empty");
                 return;
             }
 
-            // Cancel any previous request before beginning a fresh global match count.
+            if (selectText && index < 0) {
+                Log.w(TAG, "TEXT_SELECTION_IGNORED reason=negative_index index=" + index);
+                showTextSelectionMessage("L'index de correspondance doit être positif ou nul.");
+                return;
+            }
+
+            // Cancel any previous request before starting either search mode.
             if (activeSearchRequest != null) {
                 finishSearch(activeSearchRequest);
             }
             mainHandler.removeCallbacksAndMessages(null);
             clearPendingContentWait();
+
+            if (selectText) {
+                // Text-selection requests are independent from the list-search progress cache.
+                searchProgress = null;
+                String query = text.trim();
+                Log.i(TAG, "TEXT_SELECTION_MODE_STARTED query=" + cleanLogValue(query)
+                        + " occurrenceIndex=" + index
+                        + " target=currently_input_focused_editable_field");
+                attemptFocusedTextSelection(query, index, 1);
+                return;
+            }
 
             SearchRequest request = new SearchRequest(text, viewId, exact, index);
             activeSearchRequest = request;
@@ -292,6 +318,174 @@ public class TalkBackFocusService extends AccessibilityService {
             isReceiverRegistered = false;
         }
         super.onDestroy();
+    }
+
+    /**
+     * Selects the requested occurrence only inside the input-focused editable node.
+     * It deliberately does not fall back to other editable nodes in the window.
+     */
+    private void attemptFocusedTextSelection(String query, int occurrenceIndex, int attempt) {
+        ActiveWindowSnapshot activeWindow = getActiveWindowSnapshot();
+        if (activeWindow.root == null) {
+            retryOrFinishTextSelection(query, occurrenceIndex, attempt,
+                    "active_window_root_unavailable");
+            return;
+        }
+
+        AccessibilityNodeInfo focusedNode = null;
+        try {
+            focusedNode = activeWindow.root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "TEXT_SELECTION_FOCUSED_NODE_LOOKUP_FAILED attempt=" + attempt, e);
+        }
+
+        if (focusedNode == null) {
+            retryOrFinishTextSelection(query, occurrenceIndex, attempt,
+                    "no_input_focused_node");
+            return;
+        }
+
+        boolean editable;
+        boolean password;
+        boolean enabled;
+        try {
+            editable = focusedNode.isEditable();
+            password = focusedNode.isPassword();
+            enabled = focusedNode.isEnabled();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "TEXT_SELECTION_NODE_PROPERTIES_FAILED attempt=" + attempt, e);
+            retryOrFinishTextSelection(query, occurrenceIndex, attempt,
+                    "focused_node_properties_unavailable");
+            return;
+        }
+
+        Log.i(TAG, "TEXT_SELECTION_FOCUSED_NODE"
+                + " attempt=" + attempt
+                + " editable=" + editable
+                + " password=" + password
+                + " enabled=" + enabled
+                + " inputFocused=" + focusedNode.isFocused()
+                + " package=" + focusedNode.getPackageName()
+                + " class=" + focusedNode.getClassName()
+                + " viewId=" + focusedNode.getViewIdResourceName());
+
+        if (!editable || !enabled) {
+            retryOrFinishTextSelection(query, occurrenceIndex, attempt,
+                    "focused_node_not_editable_or_disabled");
+            return;
+        }
+
+        if (password) {
+            Log.w(TAG, "TEXT_SELECTION_REJECTED reason=password_field");
+            showTextSelectionMessage("La sélection est désactivée dans les champs de mot de passe.");
+            return;
+        }
+
+        CharSequence nodeText;
+        try {
+            nodeText = focusedNode.getText();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "TEXT_SELECTION_TEXT_READ_FAILED", e);
+            showTextSelectionMessage("Impossible de lire le texte du champ focalisé.");
+            return;
+        }
+
+        String fullText = nodeText == null ? "" : nodeText.toString();
+        if (fullText.isEmpty()) {
+            Log.i(TAG, "TEXT_SELECTION_NO_MATCH reason=empty_field");
+            showTextSelectionMessage("Le champ focalisé ne contient aucun texte.");
+            return;
+        }
+
+        List<Integer> occurrenceStarts = findCaseInsensitiveOccurrences(fullText, query);
+        Log.i(TAG, "TEXT_SELECTION_MATCHES"
+                + " query=" + cleanLogValue(query)
+                + " total=" + occurrenceStarts.size()
+                + " requestedIndex=" + occurrenceIndex
+                + " textLength=" + fullText.length());
+
+        if (occurrenceIndex >= occurrenceStarts.size()) {
+            Log.i(TAG, "TEXT_SELECTION_NO_MATCH reason=occurrence_index_out_of_range"
+                    + " requestedIndex=" + occurrenceIndex
+                    + " total=" + occurrenceStarts.size());
+            showTextSelectionMessage(occurrenceStarts.isEmpty()
+                    ? "Aucune correspondance n'a été trouvée."
+                    : "Correspondance " + (occurrenceIndex + 1)
+                    + " introuvable. " + occurrenceStarts.size()
+                    + " correspondance(s) disponible(s).");
+            return;
+        }
+
+        int selectionStart = occurrenceStarts.get(occurrenceIndex);
+        int selectionEnd = selectionStart + query.length();
+        Bundle arguments = new Bundle();
+        arguments.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT,
+                selectionStart);
+        arguments.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT,
+                selectionEnd);
+
+        boolean selected = false;
+        try {
+            selected = focusedNode.performAction(
+                    AccessibilityNodeInfo.ACTION_SET_SELECTION, arguments);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "TEXT_SELECTION_ACTION_FAILED", e);
+        }
+
+        Log.i(TAG, "TEXT_SELECTION_RESULT"
+                + " success=" + selected
+                + " occurrenceIndex=" + occurrenceIndex
+                + " selectionStart=" + selectionStart
+                + " selectionEnd=" + selectionEnd
+                + " query=" + cleanLogValue(query));
+
+        if (selected) {
+            showTextSelectionMessage("Correspondance " + (occurrenceIndex + 1)
+                    + " sélectionnée.");
+        } else {
+            showTextSelectionMessage(
+                    "Ce champ ne permet pas de sélectionner automatiquement le texte.");
+        }
+    }
+
+    private void retryOrFinishTextSelection(String query, int occurrenceIndex,
+                                            int attempt, String reason) {
+        if (attempt < MAX_ACTIVE_WINDOW_ATTEMPTS) {
+            Log.i(TAG, "TEXT_SELECTION_RETRY attempt=" + attempt
+                    + "/" + MAX_ACTIVE_WINDOW_ATTEMPTS + " reason=" + reason);
+            mainHandler.postDelayed(
+                    () -> attemptFocusedTextSelection(query, occurrenceIndex, attempt + 1),
+                    ACTIVE_WINDOW_RETRY_DELAY_MS);
+        } else {
+            Log.w(TAG, "TEXT_SELECTION_RETRIES_EXHAUSTED reason=" + reason);
+            showTextSelectionMessage(
+                    "Aucun champ de texte modifiable n'est actuellement focalisé.");
+        }
+    }
+
+    /**
+     * Returns every matching UTF-16 offset. Advancing by one character intentionally
+     * includes overlapping occurrences, and regionMatches keeps offsets valid for
+     * ACTION_SET_SELECTION while comparing without case sensitivity.
+     */
+    private List<Integer> findCaseInsensitiveOccurrences(String text, String query) {
+        List<Integer> starts = new ArrayList<>();
+        if (text == null || query == null || query.isEmpty()
+                || query.length() > text.length()) {
+            return starts;
+        }
+
+        int lastStart = text.length() - query.length();
+        for (int offset = 0; offset <= lastStart; offset++) {
+            if (text.regionMatches(true, offset, query, 0, query.length())) {
+                starts.add(offset);
+            }
+        }
+        return starts;
+    }
+
+    private void showTextSelectionMessage(String message) {
+        Toast.makeText(getApplicationContext(), message, Toast.LENGTH_SHORT).show();
     }
 
     /**
