@@ -86,6 +86,7 @@ public class TalkBackFocusService extends AccessibilityService {
         final List<Integer> previousVisibleMatchOrdinals = new ArrayList<>();
         final List<String> lastViewportSignature = new ArrayList<>();
         int totalUniqueMatches;
+        boolean treeScanTruncated;
         String targetIdentity;
         AccessibilityNodeInfo targetSnapshot;
         // An offscreen target gets one direct accessibility-focus attempt per viewport.
@@ -813,8 +814,7 @@ public class TalkBackFocusService extends AccessibilityService {
             return;
         }
 
-        List<AccessibilityNodeInfo> matches = findMatchingNodes(
-                activeWindow.root, request.text, request.viewId, request.exact);
+        List<AccessibilityNodeInfo> matches = findMatchingNodes(request, activeWindow.root);
         registerNewMatches(request, matches, activeWindow.root);
 
         Log.i(TAG, "ACTIVE_WINDOW_SEARCH attempt=" + attempt
@@ -826,6 +826,11 @@ public class TalkBackFocusService extends AccessibilityService {
                 + " rootSource=" + activeWindow.rootSource);
 
         AccessibilityNodeInfo selected = findCurrentTargetMatch(request, matches);
+        if (selected == null
+                && finishIfRequestedCollectionIndexIsOutOfRange(
+                request, matches, "initial_active_window_scan")) {
+            return;
+        }
         if (selected != null) {
             boolean targetVisible = selected.isVisibleToUser();
             boolean focused = attemptTargetAccessibilityFocus(request, selected, 0);
@@ -1023,6 +1028,69 @@ public class TalkBackFocusService extends AccessibilityService {
                 + " skippedOffscreenThisSnapshot=" + skippedOffscreen
                 + " requestedIndex=" + request.index
                 + " targetFound=" + (request.targetIdentity != null));
+    }
+
+    /**
+     * Returns true when a complete active-window scan contains all currently exposed
+     * matches as distinct collection items, including rows Firefox marks offscreen.
+     */
+    private boolean isCompleteOffscreenCollectionMatchSet(
+            SearchRequest request, List<AccessibilityNodeInfo> matches) {
+        if (request == null || request.treeScanTruncated
+                || matches == null || matches.isEmpty()
+                || request.totalUniqueMatches <= 0
+                || matches.size() != request.totalUniqueMatches) {
+            return false;
+        }
+
+        Set<String> collectionItems = new HashSet<>();
+        int offscreenMatches = 0;
+        for (AccessibilityNodeInfo node : matches) {
+            if (node == null) {
+                return false;
+            }
+
+            String identity = getCollectionItemIdentity(node);
+            if (identity == null || !collectionItems.add(identity)) {
+                return false;
+            }
+
+            try {
+                if (!node.isVisibleToUser()) {
+                    offscreenMatches++;
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "COMPLETE_COLLECTION_VISIBILITY_FAILED", e);
+                return false;
+            }
+        }
+
+        boolean complete = offscreenMatches > 0;
+        Log.i(TAG, "COMPLETE_COLLECTION_MATCH_SET"
+                + " complete=" + complete
+                + " treeTruncated=" + request.treeScanTruncated
+                + " treeMatches=" + matches.size()
+                + " totalUniqueMatches=" + request.totalUniqueMatches
+                + " distinctCollectionItems=" + collectionItems.size()
+                + " offscreenMatches=" + offscreenMatches);
+        return complete;
+    }
+
+    private boolean finishIfRequestedCollectionIndexIsOutOfRange(
+            SearchRequest request, List<AccessibilityNodeInfo> matches, String phase) {
+        if (request == null || request.targetIdentity != null
+                || request.index < request.totalUniqueMatches
+                || !isCompleteOffscreenCollectionMatchSet(request, matches)) {
+            return false;
+        }
+
+        Log.i(TAG, "SEARCH_EXHAUSTED_IN_ACTIVE_COLLECTION"
+                + " phase=" + phase
+                + " requestedIndex=" + request.index
+                + " totalUniqueMatches=" + request.totalUniqueMatches
+                + " currentTreeMatches=" + matches.size());
+        showNoMatchToast(request, "requested_index_exceeds_complete_collection_matches");
+        return true;
     }
 
     private boolean isDescendantOf(AccessibilityNodeInfo node,
@@ -1494,6 +1562,13 @@ public class TalkBackFocusService extends AccessibilityService {
         registerNewMatches(request, matches, activeWindow.root);
 
         AccessibilityNodeInfo selected = findCurrentTargetMatch(request, matches);
+        if (selected == null
+                && finishIfRequestedCollectionIndexIsOutOfRange(
+                request, matches, "content_refresh")) {
+            clearPendingContentWait();
+            return;
+        }
+
         Log.i(TAG, "CONTENT_WAIT_SEARCH scrollStep=" + wait.scrollStep
                 + " currentTreeMatches=" + matches.size()
                 + " totalUniqueMatches=" + request.totalUniqueMatches
@@ -1829,11 +1904,13 @@ public class TalkBackFocusService extends AccessibilityService {
         return false;
     }
 
-    private List<AccessibilityNodeInfo> findMatchingNodes(AccessibilityNodeInfo activeRoot,
-                                                            String text, String viewId,
-                                                            boolean exact) {
+    private List<AccessibilityNodeInfo> findMatchingNodes(SearchRequest request,
+                                                            AccessibilityNodeInfo activeRoot) {
         List<AccessibilityNodeInfo> matches = new ArrayList<>();
-        if (activeRoot == null) {
+        if (request == null || activeRoot == null) {
+            if (request != null) {
+                request.treeScanTruncated = false;
+            }
             return matches;
         }
 
@@ -1842,9 +1919,9 @@ public class TalkBackFocusService extends AccessibilityService {
         int visited;
         boolean truncated = false;
 
-        if (viewId != null && !viewId.isEmpty()) {
+        if (request.viewId != null && !request.viewId.isEmpty()) {
             List<AccessibilityNodeInfo> found =
-                    activeRoot.findAccessibilityNodeInfosByViewId(viewId);
+                    activeRoot.findAccessibilityNodeInfosByViewId(request.viewId);
             int count = found == null ? 0 : Math.min(found.size(), MAX_SEARCH_NODES);
             for (int i = 0; i < count; i++) {
                 AccessibilityNodeInfo node = found.get(i);
@@ -1855,11 +1932,12 @@ public class TalkBackFocusService extends AccessibilityService {
             visited = count;
             truncated = found != null && found.size() > MAX_SEARCH_NODES;
         } else {
-            int[] stats = findNodesByText(activeRoot, text, exact, matches);
+            int[] stats = findNodesByText(activeRoot, request.text, request.exact, matches);
             visited = stats[0];
             truncated = stats[1] == 1;
         }
 
+        request.treeScanTruncated = truncated;
         Log.i(TAG, "SEARCH_TREE_SUMMARY scope=complete_active_window"
                 + " visited=" + visited
                 + " totalMatches=" + matches.size()
