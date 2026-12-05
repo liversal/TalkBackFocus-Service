@@ -1557,8 +1557,7 @@ public class TalkBackFocusService extends AccessibilityService {
             return;
         }
 
-        List<AccessibilityNodeInfo> matches = findMatchingNodes(
-                activeWindow.root, request.text, request.viewId, request.exact);
+        List<AccessibilityNodeInfo> matches = findMatchingNodes(request, activeWindow.root);
         registerNewMatches(request, matches, activeWindow.root);
 
         AccessibilityNodeInfo selected = findCurrentTargetMatch(request, matches);
