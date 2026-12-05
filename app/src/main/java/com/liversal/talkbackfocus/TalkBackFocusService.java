@@ -856,38 +856,65 @@ public class TalkBackFocusService extends AccessibilityService {
     }
 
     /**
-     * Counts visible matches across successive viewport snapshots.
+     * Counts matches in the current viewport and stable collection items immediately
+     * after it. Offscreen collection rows are retained so ACTION_SHOW_ON_SCREEN can
+     * bring the requested match into view before accessibility focus is applied.
      *
-     * RecyclerView may recycle an AccessibilityNodeInfo source ID for a different row,
-     * so hashCode() is not a safe row identity. Prefer collection row/column metadata;
-     * otherwise count only the portion of the current sequence that does not overlap
-     * the end of the previous viewport.
+     * RecyclerView/WebView nodes may be recycled. Collection row/column metadata is
+     * preferred; sequence overlap remains the fallback for visible nodes without it.
      */
     private void registerNewMatches(SearchRequest request,
                                     List<AccessibilityNodeInfo> matches,
                                     AccessibilityNodeInfo activeRoot) {
         int skippedOffscreen = 0;
+        int retainedOffscreen = 0;
         AccessibilityNodeInfo scrollableRoot = findPrimaryScrollableNode(activeRoot);
         List<MatchEntry> entries = new ArrayList<>();
         List<String> currentScrollKeys = new ArrayList<>();
+
+        // Determine the leading visible position for each matched collection. This
+        // prevents rows above the current viewport from being inserted before index 0.
+        Map<String, Long> firstVisibleCollectionPositions =
+                findVisibleCollectionStartPositions(activeRoot, matches);
 
         for (AccessibilityNodeInfo node : matches) {
             if (node == null) {
                 continue;
             }
-            if (!node.isVisibleToUser()) {
-                skippedOffscreen++;
-                Log.i(TAG, "GLOBAL_MATCH_SKIPPED_OFFSCREEN"
-                        + " identity=" + getMatchIdentity(node)
-                        + " text=" + cleanLogValue(node.getText())
-                        + " description=" + cleanLogValue(node.getContentDescription())
-                        + " reason=not_visible_to_user");
-                continue;
+
+            boolean visible = node.isVisibleToUser();
+            String collectionIdentity = getCollectionItemIdentity(node);
+            boolean insideScrollable = isDescendantOf(node, scrollableRoot)
+                    || collectionIdentity != null;
+
+            if (!visible) {
+                String collectionGroup = getCollectionGroupIdentity(collectionIdentity);
+                Long firstVisiblePosition = collectionGroup == null
+                        ? null : firstVisibleCollectionPositions.get(collectionGroup);
+                Long nodePosition = getCollectionItemOrder(node);
+
+                // Hidden nodes without stable row/column metadata cannot safely be
+                // assigned a global occurrence index. Also ignore hidden rows before
+                // the current viewport's first visible item.
+                if (collectionIdentity == null || firstVisiblePosition == null
+                        || nodePosition == null || nodePosition < firstVisiblePosition) {
+                    skippedOffscreen++;
+                    Log.i(TAG, "GLOBAL_MATCH_SKIPPED_OFFSCREEN"
+                            + " identity=" + getMatchIdentity(node)
+                            + " text=" + cleanLogValue(node.getText())
+                            + " description=" + cleanLogValue(node.getContentDescription())
+                            + " reason=no_forward_collection_position");
+                    continue;
+                }
+
+                retainedOffscreen++;
+                Log.i(TAG, "GLOBAL_MATCH_RETAINED_OFFSCREEN"
+                        + " identity=" + collectionIdentity
+                        + " rowColumnOrder=" + nodePosition
+                        + " firstVisibleOrder=" + firstVisiblePosition
+                        + " reason=stable_collection_item_after_viewport_start");
             }
 
-            boolean insideScrollable = isDescendantOf(node, scrollableRoot);
-            String collectionIdentity = insideScrollable
-                    ? getCollectionItemIdentity(node) : null;
             String key = collectionIdentity != null
                     ? collectionIdentity : getMatchFingerprint(node);
             String staticIdentity = insideScrollable
@@ -895,7 +922,9 @@ public class TalkBackFocusService extends AccessibilityService {
 
             entries.add(new MatchEntry(
                     node, insideScrollable, collectionIdentity, key, staticIdentity));
-            if (insideScrollable) {
+            // The overlap sequence describes the visible viewport only. Hidden
+            // collection items receive stable ordinals from row/column metadata.
+            if (insideScrollable && visible) {
                 currentScrollKeys.add(key);
             }
         }
@@ -908,6 +937,7 @@ public class TalkBackFocusService extends AccessibilityService {
 
         for (MatchEntry entry : entries) {
             Integer ordinal;
+            boolean visible = entry.node.isVisibleToUser();
 
             if (!entry.insideScrollableContent) {
                 ordinal = request.seenStaticOrdinals.get(entry.staticIdentity);
@@ -923,8 +953,10 @@ public class TalkBackFocusService extends AccessibilityService {
                     request.seenCollectionOrdinals.put(entry.collectionIdentity, ordinal);
                     registeredThisSnapshot++;
                 }
-                currentScrollOrdinals.add(ordinal);
-                scrollPosition++;
+                if (visible) {
+                    currentScrollOrdinals.add(ordinal);
+                    scrollPosition++;
+                }
             } else {
                 if (scrollPosition < overlap
                         && request.previousVisibleMatchOrdinals.size()
@@ -944,8 +976,9 @@ public class TalkBackFocusService extends AccessibilityService {
                     + " identitySource=" + (!entry.insideScrollableContent
                     ? "fixed_window_content"
                     : (entry.collectionIdentity != null
-                    ? "collection_metadata" : "viewport_sequence"))
-                    + " visible=true"
+                    ? (visible ? "collection_metadata" : "offscreen_collection_metadata")
+                    : "viewport_sequence"))
+                    + " visible=" + visible
                     + " text=" + cleanLogValue(entry.node.getText())
                     + " description=" + cleanLogValue(entry.node.getContentDescription()));
 
@@ -957,7 +990,8 @@ public class TalkBackFocusService extends AccessibilityService {
                     Log.w(TAG, "TARGET_NODE_SNAPSHOT_FAILED globalIndex=" + ordinal, e);
                 }
                 Log.i(TAG, "GLOBAL_TARGET_IDENTIFIED requestedIndex=" + request.index
-                        + " identity=" + request.targetIdentity);
+                        + " identity=" + request.targetIdentity
+                        + " visible=" + visible);
             }
         }
 
@@ -976,6 +1010,7 @@ public class TalkBackFocusService extends AccessibilityService {
         Log.i(TAG, "GLOBAL_MATCH_COUNT totalUniqueMatches=" + request.totalUniqueMatches
                 + " registeredThisSnapshot=" + registeredThisSnapshot
                 + " viewportOverlap=" + overlap
+                + " retainedOffscreenCollectionMatches=" + retainedOffscreen
                 + " skippedOffscreenThisSnapshot=" + skippedOffscreen
                 + " requestedIndex=" + request.index
                 + " targetFound=" + (request.targetIdentity != null));
@@ -1114,6 +1149,114 @@ public class TalkBackFocusService extends AccessibilityService {
             Log.w(TAG, "COLLECTION_IDENTITY_FAILED", e);
             return null;
         }
+    }
+
+    /**
+     * Finds the first visible row/column position for each collection represented
+     * among the matches. This establishes the current-viewport search origin even
+     * when the query has no currently visible match but its table still has visible rows.
+     */
+    private Map<String, Long> findVisibleCollectionStartPositions(
+            AccessibilityNodeInfo activeRoot, List<AccessibilityNodeInfo> matches) {
+        Map<String, Long> firstPositions = new HashMap<>();
+        Set<String> matchedGroups = new HashSet<>();
+        if (activeRoot == null || matches == null || matches.isEmpty()) {
+            return firstPositions;
+        }
+
+        for (AccessibilityNodeInfo match : matches) {
+            if (match == null) {
+                continue;
+            }
+            String identity = getCollectionItemIdentity(match);
+            String group = getCollectionGroupIdentity(identity);
+            if (group != null) {
+                matchedGroups.add(group);
+            }
+        }
+        if (matchedGroups.isEmpty()) {
+            return firstPositions;
+        }
+
+        List<AccessibilityNodeInfo> pending = new ArrayList<>();
+        pending.add(activeRoot);
+        int visited = 0;
+
+        while (!pending.isEmpty() && visited < MAX_SEARCH_NODES) {
+            AccessibilityNodeInfo node = pending.remove(pending.size() - 1);
+            if (node == null) {
+                continue;
+            }
+            visited++;
+
+            try {
+                if (node.isVisibleToUser()) {
+                    String identity = getCollectionItemIdentity(node);
+                    String group = getCollectionGroupIdentity(identity);
+                    if (group != null && matchedGroups.contains(group)) {
+                        Long position = getCollectionItemOrder(node);
+                        if (position != null) {
+                            Long previous = firstPositions.get(group);
+                            if (previous == null || position < previous) {
+                                firstPositions.put(group, position);
+                            }
+                        }
+                    }
+                }
+
+                int childCount = node.getChildCount();
+                for (int i = childCount - 1; i >= 0; i--) {
+                    AccessibilityNodeInfo child = node.getChild(i);
+                    if (child != null) {
+                        pending.add(child);
+                    }
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "COLLECTION_VIEWPORT_SCAN_FAILED visited=" + visited, e);
+            }
+        }
+
+        Log.i(TAG, "COLLECTION_VIEWPORT_STARTS groups=" + firstPositions.size()
+                + " visited=" + visited);
+        return firstPositions;
+    }
+
+    private String getCollectionGroupIdentity(String collectionIdentity) {
+        if (collectionIdentity == null) {
+            return null;
+        }
+        int rowMarker = collectionIdentity.lastIndexOf("|row:");
+        return rowMarker < 0 ? null : collectionIdentity.substring(0, rowMarker);
+    }
+
+    private Long getCollectionItemOrder(AccessibilityNodeInfo node) {
+        if (node == null) {
+            return null;
+        }
+
+        AccessibilityNodeInfo itemNode = node;
+        AccessibilityNodeInfo.CollectionItemInfo itemInfo = null;
+        int depth = 0;
+        while (itemNode != null && depth++ < 20) {
+            try {
+                itemInfo = itemNode.getCollectionItemInfo();
+                if (itemInfo != null && itemInfo.getRowIndex() >= 0
+                        && itemInfo.getColumnIndex() >= 0) {
+                    break;
+                }
+                itemNode = itemNode.getParent();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "COLLECTION_ITEM_ORDER_READ_FAILED", e);
+                return null;
+            }
+        }
+
+        if (itemNode == null || itemInfo == null) {
+            return null;
+        }
+
+        return (((long) itemInfo.getRowIndex()) << 32)
+                | (((long) itemInfo.getColumnIndex()) & 0xffffffffL);
     }
 
     private String getMatchFingerprint(AccessibilityNodeInfo node) {
@@ -1257,6 +1400,19 @@ public class TalkBackFocusService extends AccessibilityService {
                 clearPendingContentWait();
                 showNoMatchToast(request, "active_window_root_lost_during_wait");
             }
+            return;
+        }
+
+        String currentPackage = activeWindow.root.getPackageName() == null
+                ? null : activeWindow.root.getPackageName().toString();
+        if (wait.activePackage != null
+                && !sameNullableString(wait.activePackage, currentPackage)) {
+            Log.w(TAG, "CONTENT_WAIT_ABORTED reason=active_package_changed"
+                    + " originalPackage=" + wait.activePackage
+                    + " currentPackage=" + currentPackage
+                    + " requestedIndex=" + request.index);
+            clearPendingContentWait();
+            finishSearch(request);
             return;
         }
 
