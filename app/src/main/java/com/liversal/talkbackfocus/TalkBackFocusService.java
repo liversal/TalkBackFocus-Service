@@ -88,6 +88,8 @@ public class TalkBackFocusService extends AccessibilityService {
         int totalUniqueMatches;
         String targetIdentity;
         AccessibilityNodeInfo targetSnapshot;
+        // An offscreen target gets one direct accessibility-focus attempt per viewport.
+        int lastOffscreenFocusAttemptScrollStep = -1;
         int rewindSteps;
         String activePackage;
         boolean rewindingToTop = true;
@@ -824,18 +826,25 @@ public class TalkBackFocusService extends AccessibilityService {
                 + " rootSource=" + activeWindow.rootSource);
 
         AccessibilityNodeInfo selected = findCurrentTargetMatch(request, matches);
-        if (selected != null && selected.isVisibleToUser()) {
-            boolean focused = applyAccessibilityFocus(selected);
+        if (selected != null) {
+            boolean targetVisible = selected.isVisibleToUser();
+            boolean focused = attemptTargetAccessibilityFocus(request, selected, 0);
             Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
+                    + " targetVisible=" + targetVisible
                     + " selectedGlobalIndex=" + request.index
                     + " totalUniqueMatches=" + request.totalUniqueMatches
                     + " scrollStep=0");
-            if (focused) {
-                refreshSearchViewportSignature(request);
+
+            // Preserve the established behavior for visible matches. For an offscreen
+            // match, continue to the reveal/scroll fallback only if direct focus fails.
+            if (focused || targetVisible) {
+                if (focused) {
+                    refreshSearchViewportSignature(request);
+                }
+                request.completedSuccessfully = focused;
+                finishSearch(request);
+                return;
             }
-            request.completedSuccessfully = focused;
-            finishSearch(request);
-            return;
         }
 
         if (request.targetIdentity != null) {
@@ -1305,27 +1314,84 @@ public class TalkBackFocusService extends AccessibilityService {
         return null;
     }
 
+    /**
+     * Attempts accessibility focus on the exact match, including when the browser marks
+     * its virtual node as offscreen. If it fails, the caller can try scrolling instead.
+     */
+    private boolean attemptTargetAccessibilityFocus(SearchRequest request,
+                                                     AccessibilityNodeInfo target,
+                                                     int scrollStep) {
+        if (request == null || target == null) {
+            return false;
+        }
+
+        boolean visible;
+        try {
+            visible = target.isVisibleToUser();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "TARGET_VISIBILITY_READ_FAILED", e);
+            visible = false;
+        }
+
+        if (!visible && request.lastOffscreenFocusAttemptScrollStep == scrollStep) {
+            Log.i(TAG, "OFFSCREEN_FOCUS_SKIPPED reason=already_attempted_for_viewport"
+                    + " globalIndex=" + request.index
+                    + " scrollStep=" + scrollStep);
+            return false;
+        }
+        if (!visible) {
+            request.lastOffscreenFocusAttemptScrollStep = scrollStep;
+        }
+
+        boolean focused = applyAccessibilityFocus(target);
+        Log.i(TAG, "TARGET_ACCESSIBILITY_FOCUS_RESULT success=" + focused
+                + " visible=" + visible
+                + " globalIndex=" + request.index
+                + " scrollStep=" + scrollStep
+                + " identity=" + request.targetIdentity);
+        return focused;
+    }
+
     private boolean requestTargetOnScreen(SearchRequest request,
                                           AccessibilityNodeInfo target, int scrollStep) {
         if (target == null || request.targetIdentity == null) {
             return false;
         }
 
-        boolean shown = false;
-        try {
-            shown = target.performAction(
-                    AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
-        } catch (RuntimeException e) {
-            Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED", e);
+        AccessibilityNodeInfo current = target;
+        int depth = 0;
+        while (current != null && depth < 30) {
+            boolean shown = false;
+            try {
+                shown = current.performAction(
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
+            } catch (RuntimeException e) {
+                Log.w(TAG, "SHOW_MATCH_ON_SCREEN_FAILED depth=" + depth, e);
+            }
+
+            Log.i(TAG, "SHOW_MATCH_ON_SCREEN_ATTEMPT result=" + shown
+                    + " globalIndex=" + request.index
+                    + " scrollStep=" + scrollStep
+                    + " ancestorDepth=" + depth
+                    + " class=" + current.getClassName()
+                    + " viewId=" + current.getViewIdResourceName());
+
+            if (shown) {
+                return true;
+            }
+
+            try {
+                current = current.getParent();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "SHOW_MATCH_ON_SCREEN_PARENT_FAILED depth=" + depth, e);
+                return false;
+            }
+            depth++;
         }
 
-        Log.i(TAG, "SHOW_MATCH_ON_SCREEN result=" + shown
-                + " globalIndex=" + request.index
-                + " scrollStep=" + scrollStep
-                + " viewId=" + target.getViewIdResourceName()
-                + " text=" + cleanLogValue(target.getText())
-                + " description=" + cleanLogValue(target.getContentDescription()));
-        return shown;
+        Log.i(TAG, "SHOW_MATCH_ON_SCREEN_EXHAUSTED globalIndex=" + request.index
+                + " scrollStep=" + scrollStep + " ancestorsTried=" + depth);
+        return false;
     }
 
     private void startContentWait(SearchRequest request, int scrollStep,
@@ -1435,10 +1501,13 @@ public class TalkBackFocusService extends AccessibilityService {
                 + " targetPresentInCurrentTree=" + (selected != null)
                 + " remainingMs=" + Math.max(0L, wait.deadlineUptimeMs - now));
 
-        if (selected != null && selected.isVisibleToUser()) {
+        boolean selectedVisible = selected != null && selected.isVisibleToUser();
+        if (selectedVisible) {
             clearPendingContentWait();
-            boolean focused = applyAccessibilityFocus(selected);
+            boolean focused = attemptTargetAccessibilityFocus(
+                    request, selected, wait.scrollStep);
             Log.i(TAG, "FOCUS_FINAL_RESULT success=" + focused
+                    + " targetVisible=true"
                     + " selectedGlobalIndex=" + request.index
                     + " totalUniqueMatches=" + request.totalUniqueMatches
                     + " scrollStep=" + wait.scrollStep
@@ -1447,6 +1516,23 @@ public class TalkBackFocusService extends AccessibilityService {
                 refreshSearchViewportSignature(request);
             }
             request.completedSuccessfully = focused;
+            finishSearch(request);
+            return;
+        }
+
+        // Firefox exposes the later table rows in its accessibility tree even while
+        // isVisibleToUser() is false. Try accessibility focus on that exact virtual
+        // node before asking the WebView to scroll. Retry only after the viewport moved.
+        if (selected != null && attemptTargetAccessibilityFocus(
+                request, selected, wait.scrollStep)) {
+            clearPendingContentWait();
+            Log.i(TAG, "FOCUS_FINAL_RESULT success=true targetVisible=false"
+                    + " selectedGlobalIndex=" + request.index
+                    + " totalUniqueMatches=" + request.totalUniqueMatches
+                    + " scrollStep=" + wait.scrollStep
+                    + " triggeredAfterOffscreenFocus=true");
+            refreshSearchViewportSignature(request);
+            request.completedSuccessfully = true;
             finishSearch(request);
             return;
         }
