@@ -614,12 +614,31 @@ public class TalkBackFocusService extends AccessibilityService {
         }
 
         List<String> currentSignature = buildViewportSignature(activeWindow.root);
-        if (currentSignature.isEmpty()
-                || !currentSignature.equals(progress.lastViewportSignature)) {
+        if (currentSignature.isEmpty()) {
+            Log.i(TAG, "SEARCH_PROGRESS_NOT_RESUMED reason=viewport_signature_unavailable");
+            return false;
+        }
+
+        boolean sameViewport = currentSignature.equals(progress.lastViewportSignature);
+        if (!sameViewport && !hasStableProgressIdentities(progress)) {
             Log.i(TAG, "SEARCH_PROGRESS_NOT_RESUMED reason=viewport_changed"
                     + " previousAnchors=" + progress.lastViewportSignature.size()
-                    + " currentAnchors=" + currentSignature.size());
+                    + " currentAnchors=" + currentSignature.size()
+                    + " stableCollectionProgress=false");
             return false;
+        }
+
+        if (!sameViewport) {
+            // A focus action can make Android/MacroDroid rebuild the visible rows even
+            // though the user is continuing the same search. For collection rows,
+            // row/column identity is stable across viewport movement, so reuse the
+            // accumulated ordinals rather than rewinding the RecyclerView to its top.
+            Log.i(TAG, "SEARCH_PROGRESS_RESUMED_VIEWPORT_CHANGED"
+                    + " previousAnchors=" + progress.lastViewportSignature.size()
+                    + " currentAnchors=" + currentSignature.size()
+                    + " stableCollectionMatches=" + progress.seenCollectionOrdinals.size()
+                    + " stableStaticMatches=" + progress.seenStaticOrdinals.size()
+                    + " totalUniqueMatches=" + progress.totalUniqueMatches);
         }
 
         request.totalUniqueMatches = progress.totalUniqueMatches;
@@ -627,8 +646,36 @@ public class TalkBackFocusService extends AccessibilityService {
         request.seenStaticOrdinals.putAll(progress.seenStaticOrdinals);
         request.previousVisibleMatchKeys.addAll(progress.previousVisibleMatchKeys);
         request.previousVisibleMatchOrdinals.addAll(progress.previousVisibleMatchOrdinals);
-        request.lastViewportSignature.addAll(progress.lastViewportSignature);
+        // Save the current viewport as the new baseline for the next consecutive index.
+        request.lastViewportSignature.addAll(currentSignature);
         request.activePackage = progress.activePackage;
+        return true;
+    }
+
+    /**
+     * Cross-viewport resume is safe only when every previously counted match has a
+     * stable identity. Collection rows use RecyclerView row/column metadata; fixed
+     * window matches use their stable ancestor/child-path identity. If any old
+     * scrollable match depended on viewport sequence overlap, retain the strict
+     * viewport-signature requirement to avoid counting it twice.
+     */
+    private boolean hasStableProgressIdentities(SearchProgress progress) {
+        if (progress == null || progress.totalUniqueMatches <= 0
+                || progress.seenCollectionOrdinals.isEmpty()) {
+            return false;
+        }
+
+        int stableIdentityCount = progress.seenCollectionOrdinals.size()
+                + progress.seenStaticOrdinals.size();
+        if (stableIdentityCount != progress.totalUniqueMatches) {
+            return false;
+        }
+
+        for (String key : progress.previousVisibleMatchKeys) {
+            if (key == null || !key.contains("|row:")) {
+                return false;
+            }
+        }
         return true;
     }
 
